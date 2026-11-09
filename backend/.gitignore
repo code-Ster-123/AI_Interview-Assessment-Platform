@@ -1,0 +1,14 @@
+# Backend Environment and Secrets
+.env
+.env.*
+!.env.example
+
+# Python Environment
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Evaluations output
+evaluations/*.json
+!evaluations/.gitkeep
