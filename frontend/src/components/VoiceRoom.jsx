@@ -101,6 +101,10 @@ export function VoiceRoom({ onDisconnect }) {
       try {
         const text = new TextDecoder().decode(payload);
         const data = JSON.parse(text);
+        if (data.type === "INTERVIEW_CONCLUDING") {
+          setIsConcluding(true);
+          return;
+        }
         if (data.type === "CONCLUSION_COMPLETED") {
           if (room) room.disconnect();
           if (onDisconnect) onDisconnect();

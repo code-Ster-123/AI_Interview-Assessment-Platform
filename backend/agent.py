@@ -53,12 +53,14 @@ class InterviewFunctionContext(FunctionContext):
         session_ref: AgentSession = None,
         agent_ref: Agent = None,
         eval_callback=None,
+        conclude_callback=None,
     ):
         super().__init__()
         self.orchestrator = orchestrator
         self.session = session_ref
         self.agent = agent_ref
         self.eval_callback = eval_callback
+        self.conclude_callback = conclude_callback
 
     @ai_callable(
         description="Call this function when the candidate has adequately satisfied the required mandate criteria for the current question, OR when maximum probing attempts have been exhausted and it is time to move to the next question."
@@ -102,26 +104,14 @@ class InterviewFunctionContext(FunctionContext):
 
             return f"Advanced to Question {self.orchestrator.current_idx + 1}: {next_q.question_text}"
         else:
-            # All questions completed
-            wrap_instructions = get_wrap_up_instructions(self.orchestrator.role_title)
-            if self.agent:
-                self.agent.instructions = wrap_instructions
-            if self.session and hasattr(self.session, "update_agent"):
-                self.session.update_agent(self.agent)
-
-            logger.info("All interview stages concluded. Initiating wrap-up.")
-            if self.session:
-                asyncio.create_task(
-                    self.session.generate_reply(
-                        instructions="Deliver the conclusion as specified in your wrap-up instructions, warmly thanking the candidate."
-                    )
-                )
-
-            # Trigger background post-session evaluation
-            if self.eval_callback:
+            # All questions completed (e.g. after concluding the 3rd question)
+            logger.info("All interview stages concluded. Initiating graceful wrap-up.")
+            if self.conclude_callback:
+                asyncio.create_task(self.conclude_callback(reason="completed"))
+            elif self.eval_callback:
                 asyncio.create_task(self.eval_callback())
 
-            return "All questions in the question bank have concluded. Interview completed."
+            return "All questions in the question bank have concluded. Delivering final closing remarks to the candidate."
 
 
 async def entrypoint(ctx: JobContext):
@@ -298,32 +288,54 @@ async def entrypoint(ctx: JobContext):
         except Exception as e:
             logger.warning(f"Error logging interviewer turn: {e}")
 
-    # Hook Explicit Interview Conclusion Signal from Client
+    # Hook Explicit & Question-Completion Interview Conclusion
     is_concluding = False
 
-    async def handle_graceful_conclusion():
+    async def handle_graceful_conclusion(reason="explicit"):
         nonlocal is_concluding
         if is_concluding:
             return
         is_concluding = True
 
-        logger.info(f"Explicit conclusion requested for {candidate_id}. Delivering closing remarks...")
+        logger.info(f"Conclusion requested for {candidate_id} (reason: {reason}). Delivering closing remarks...")
+        
+        # 1. Notify client that conclusion has started so UI shows concluding state
         try:
-            # 1. Ask Gemini to speak the warm concluding message
-            await session.generate_reply(
-                instructions=(
-                    f"The candidate has ended the interview. Warmly thank them for their time and thoughtful responses today. "
+            start_packet = json.dumps({"type": "INTERVIEW_CONCLUDING", "reason": reason}).encode("utf-8")
+            await ctx.room.local_participant.publish_data(
+                start_packet,
+                reliable=True,
+                topic="interview_control",
+            )
+        except Exception as pe:
+            logger.warning(f"Could not publish conclusion start: {pe}")
+
+        try:
+            # 2. Ask Gemini to speak the warm concluding message
+            if reason == "completed":
+                close_prompt = (
+                    f"All interview questions have now been completed! Warmly thank the candidate for their time and "
+                    f"thoughtful responses throughout the interview for the {orchestrator.role_title} position. "
+                    f"Let them know that the interview is now complete and their comprehensive evaluation report is being generated right now. "
+                    f"Wish them a wonderful day. Keep it concise, friendly, professional, and natural (1 to 2 sentences). "
+                    f"Do NOT ask any further questions."
+                )
+            else:
+                close_prompt = (
+                    f"The candidate has concluded the interview. Warmly thank them for their time and thoughtful responses today "
+                    f"for the {orchestrator.role_title} role. "
                     f"Let them know that their evaluation report is now being finalized and wish them a great day. "
                     f"Keep it concise, friendly, and natural (1 to 2 sentences). Do NOT ask any further questions."
                 )
-            )
 
-            # 2. Wait for audio playback to deliver
-            await asyncio.sleep(4.5)
+            await session.generate_reply(instructions=close_prompt)
 
-            # 3. Notify client that conclusion audio is finished
+            # 3. Wait for audio playback to deliver
+            await asyncio.sleep(5.0)
+
+            # 4. Notify client that conclusion audio is finished
             try:
-                ack_packet = json.dumps({"type": "CONCLUSION_COMPLETED"}).encode("utf-8")
+                ack_packet = json.dumps({"type": "CONCLUSION_COMPLETED", "reason": reason}).encode("utf-8")
                 await ctx.room.local_participant.publish_data(
                     ack_packet,
                     reliable=True,
@@ -332,7 +344,7 @@ async def entrypoint(ctx: JobContext):
             except Exception as pe:
                 logger.warning(f"Could not publish conclusion ack: {pe}")
 
-            # 4. Trigger evaluation and disconnect
+            # 5. Trigger evaluation and disconnect
             await asyncio.sleep(0.5)
             await run_evaluation()
             await ctx.room.disconnect()
@@ -340,6 +352,9 @@ async def entrypoint(ctx: JobContext):
             logger.error(f"Error during graceful conclusion: {e}")
             await run_evaluation()
             await ctx.room.disconnect()
+
+    # Wire conclude callback into function context for question-completion trigger
+    fnc_ctx.conclude_callback = handle_graceful_conclusion
 
     @ctx.room.on("data_received")
     def on_data_received(data_packet):
@@ -349,7 +364,7 @@ async def entrypoint(ctx: JobContext):
             msg = json.loads(text)
             if msg.get("type") == "END_INTERVIEW":
                 logger.info(f"Received END_INTERVIEW signal from candidate {candidate_id}")
-                asyncio.create_task(handle_graceful_conclusion())
+                asyncio.create_task(handle_graceful_conclusion(reason="explicit"))
         except Exception as e:
             logger.warning(f"Error processing data packet: {e}")
 
