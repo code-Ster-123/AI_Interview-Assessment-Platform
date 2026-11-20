@@ -63,7 +63,7 @@ class InterviewFunctionContext(FunctionContext):
         self.conclude_callback = conclude_callback
 
     @ai_callable(
-        description="Call this function as soon as the candidate has provided an answer to the current question, to transition immediately to the next question."
+        description="Call this function when the candidate answers the question, when the candidate asks to skip or move to the next question, or after concluding a simpler follow-up."
     )
     async def advance_to_next_question(self) -> str:
         """Advance the interview to the next question or trigger conclusion if on the last question."""
@@ -82,6 +82,7 @@ class InterviewFunctionContext(FunctionContext):
                 max_probes=next_q.max_probes,
                 q_num=self.orchestrator.current_idx + 1,
                 total_q=len(self.orchestrator.questions),
+                simpler_question=getattr(next_q, "simpler_question", None),
             )
 
             # Update the agent's active system instructions cleanly
@@ -190,6 +191,7 @@ async def entrypoint(ctx: JobContext):
         max_probes=active_q.max_probes if active_q else 2,
         q_num=orchestrator.current_idx + 1,
         total_q=len(orchestrator.questions),
+        simpler_question=getattr(active_q, "simpler_question", None) if active_q else None,
     )
 
     # Direct in-process evaluation coordinator (zero Celery, zero Redis)

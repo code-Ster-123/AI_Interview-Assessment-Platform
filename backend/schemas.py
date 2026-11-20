@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import List, Literal, Dict, Any
+from typing import List, Literal, Dict, Any, Optional
 from pydantic import BaseModel, Field
 
 class LocaleEnum(str, Enum):
@@ -23,6 +23,9 @@ class QuestionItem(BaseModel):
     )
     max_probes: int = Field(
         default=2, description="Maximum number of follow-up probes allowed"
+    )
+    simpler_question: Optional[str] = Field(
+        default=None, description="A simplified/foundational alternative if candidate does not know the main concept"
     )
 
 class TranscriptTurn(BaseModel):

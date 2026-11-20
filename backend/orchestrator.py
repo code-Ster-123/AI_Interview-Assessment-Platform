@@ -18,7 +18,8 @@ def get_default_question_bank() -> List[QuestionItem]:
                 "Explains drift detection techniques (e.g. KS test, PSI, embedding drift, or prediction distribution shifts)",
                 "Articulates automated alerting, fallback heuristics, or retraining triggers"
             ],
-            max_probes=2
+            max_probes=2,
+            simpler_question="At a high level, how do you know when a machine learning model deployed in production starts degrading, and what is data drift?"
         ),
         QuestionItem(
             id="Q2_CORE_TECH",
@@ -29,7 +30,8 @@ def get_default_question_bank() -> List[QuestionItem]:
                 "Clarifies how Multi-Query Attention (MQA) or Grouped-Query Attention (GQA) reduces memory bandwidth bottlenecks by sharing key/value heads",
                 "Distinguishes compute-bound prefill phase versus memory-bandwidth-bound decode phase"
             ],
-            max_probes=2
+            max_probes=2,
+            simpler_question="At a high level, why does generating text token-by-token with an LLM consume significant memory, or what is the purpose of caching during attention?"
         ),
         QuestionItem(
             id="Q3_SITUATIONAL",
@@ -40,7 +42,8 @@ def get_default_question_bank() -> List[QuestionItem]:
                 "Provides concrete engineering mitigations (e.g. dynamic request batching, model quantization/TensorRT, caching, asynchronous fallbacks)",
                 "Defines graceful degradation strategies to ensure strict SLA/SLO adherence"
             ],
-            max_probes=2
+            max_probes=2,
+            simpler_question="If a backend service or API suddenly gets very slow under heavy user traffic, where would you check first to find and fix the bottleneck?"
         )
     ]
 
