@@ -84,25 +84,25 @@ class InterviewFunctionContext(FunctionContext):
                 total_q=len(self.orchestrator.questions),
             )
 
-            # Update the agent's active system instructions
-            if self.agent:
-                self.agent.instructions = new_instructions
-            if self.session and hasattr(self.session, "update_agent"):
-                self.session.update_agent(self.agent)
+            # Update the agent's active system instructions cleanly
+            if self.agent and hasattr(self.agent, "update_instructions"):
+                try:
+                    await self.agent.update_instructions(new_instructions)
+                    logger.info(
+                        f"Updated agent instructions for Question {self.orchestrator.current_idx + 1}"
+                    )
+                except Exception as e:
+                    logger.warning(f"Could not update agent instructions: {e}")
 
             transition_text = (
                 f"Got it. Let's move on to the next question: {next_q.question_text}"
             )
             logger.info(f"Speaking transition to next question: {next_q.id}")
 
-            if self.session:
-                asyncio.create_task(
-                    self.session.generate_reply(
-                        instructions=f"Say: '{transition_text}' clearly and naturally, then pause and wait for the candidate's answer."
-                    )
-                )
-
-            return f"Advanced to Question {self.orchestrator.current_idx + 1}: {next_q.question_text}"
+            return (
+                f"Advanced to Question {self.orchestrator.current_idx + 1} of {len(self.orchestrator.questions)}: '{next_q.question_text}'. "
+                f"Briefly acknowledge the candidate's answer and clearly ask this question aloud now: '{next_q.question_text}'."
+            )
         else:
             # All questions completed (e.g. after concluding the 3rd question)
             logger.info("All interview questions concluded. Initiating graceful wrap-up.")
@@ -315,11 +315,10 @@ async def entrypoint(ctx: JobContext):
                 )
                 user_prompt = "The interview has been concluded. Please speak your warm concluding remarks aloud now."
 
-            # Generate reply with active turn prompt and interruptions locked off
+            # Generate reply with active turn prompt (let RealtimeModel manage turn detection)
             handle = session.generate_reply(
                 instructions=close_prompt,
                 user_input=user_prompt,
-                allow_interruptions=False,
             )
 
             # Wait for audio playback to fully deliver
@@ -339,6 +338,9 @@ async def entrypoint(ctx: JobContext):
                 )
             except Exception as pe:
                 logger.warning(f"Could not publish conclusion ack: {pe}")
+
+            # Allow data packet to flush before disconnecting room transport
+            await asyncio.sleep(0.5)
 
             # 5. Non-blocking in-process evaluation dispatch & Immediate Room Disconnect
             asyncio.create_task(run_evaluation())
