@@ -256,7 +256,7 @@ async def entrypoint(ctx: JobContext):
     agent = Agent(instructions=initial_instructions, tools=tools)
     fnc_ctx.agent = agent
 
-    session = AgentSession(llm=realtime_model)
+    session = AgentSession(llm=realtime_model, tools=tools)
     fnc_ctx.session = session
 
     # Hook real-time transcript capture (syncs to orchestrator + Redis WAL)
@@ -290,16 +290,18 @@ async def entrypoint(ctx: JobContext):
 
     # Hook Explicit & Question-Completion Interview Conclusion
     is_concluding = False
+    conclude_lock = asyncio.Lock()
 
     async def handle_graceful_conclusion(reason="explicit"):
         nonlocal is_concluding
-        if is_concluding:
-            return
-        is_concluding = True
+        async with conclude_lock:
+            if is_concluding:
+                return
+            is_concluding = True
 
-        logger.info(f"Conclusion requested for {candidate_id} (reason: {reason}). Delivering closing remarks...")
+        logger.info(f"Conclusion initiated for {candidate_id} (reason: {reason}). Delivering closing remarks...")
         
-        # 1. Notify client that conclusion has started so UI shows concluding state
+        # 1. Notify client that conclusion has started so UI immediately enters concluding state
         try:
             start_packet = json.dumps({"type": "INTERVIEW_CONCLUDING", "reason": reason}).encode("utf-8")
             await ctx.room.local_participant.publish_data(
@@ -311,7 +313,7 @@ async def entrypoint(ctx: JobContext):
             logger.warning(f"Could not publish conclusion start: {pe}")
 
         try:
-            # 2. Ask Gemini to speak the warm concluding message
+            # 2. Ask Gemini to speak the single warm concluding message
             if reason == "completed":
                 close_prompt = (
                     f"All interview questions have now been completed! Warmly thank the candidate for their time and "
@@ -330,10 +332,10 @@ async def entrypoint(ctx: JobContext):
 
             await session.generate_reply(instructions=close_prompt)
 
-            # 3. Wait for audio playback to deliver
-            await asyncio.sleep(5.0)
+            # 3. Wait for audio playback to deliver (~4.5s)
+            await asyncio.sleep(4.5)
 
-            # 4. Notify client that conclusion audio is finished
+            # 4. Notify client that conclusion audio is finished -> triggers instant UI redirection
             try:
                 ack_packet = json.dumps({"type": "CONCLUSION_COMPLETED", "reason": reason}).encode("utf-8")
                 await ctx.room.local_participant.publish_data(
@@ -344,13 +346,13 @@ async def entrypoint(ctx: JobContext):
             except Exception as pe:
                 logger.warning(f"Could not publish conclusion ack: {pe}")
 
-            # 5. Trigger evaluation and disconnect
-            await asyncio.sleep(0.5)
-            await run_evaluation()
+            # 5. Non-blocking evaluation dispatch & Immediate Room Disconnect
+            # Evaluation runs in background; candidate is immediately disconnected and routed to report view
+            asyncio.create_task(run_evaluation())
             await ctx.room.disconnect()
         except Exception as e:
             logger.error(f"Error during graceful conclusion: {e}")
-            await run_evaluation()
+            asyncio.create_task(run_evaluation())
             await ctx.room.disconnect()
 
     # Wire conclude callback into function context for question-completion trigger
