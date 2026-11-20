@@ -198,7 +198,7 @@ async def entrypoint(ctx: JobContext):
     eval_lock = asyncio.Lock()
     eval_completed = False
 
-    async def run_evaluation():
+    async def run_evaluation(reason=None):
         nonlocal eval_completed
         async with eval_lock:
             if eval_completed:
@@ -227,6 +227,9 @@ async def entrypoint(ctx: JobContext):
                 f"Error during post-interview evaluation report generation: {e}",
                 exc_info=True,
             )
+
+    # Register evaluation shutdown callback so LiveKit awaits it on any room shutdown
+    ctx.add_shutdown_callback(run_evaluation)
 
     # Tool and Function Context
     fnc_ctx = InterviewFunctionContext(
@@ -341,15 +344,18 @@ async def entrypoint(ctx: JobContext):
             except Exception as pe:
                 logger.warning(f"Could not publish conclusion ack: {pe}")
 
-            # Allow data packet to flush before disconnecting room transport
+            # Allow data packet to flush to the candidate UI before evaluation
             await asyncio.sleep(0.5)
 
-            # 5. Non-blocking in-process evaluation dispatch & Immediate Room Disconnect
-            asyncio.create_task(run_evaluation())
+            # 5. Await evaluation report generation in-process so it writes safely to disk
+            logger.info("Awaiting evaluation generation prior to closing room...")
+            await run_evaluation(reason=reason)
+
+            # 6. Clean room disconnect after report is finalized
             await ctx.room.disconnect()
         except Exception as e:
             logger.error(f"Error during graceful conclusion: {e}")
-            asyncio.create_task(run_evaluation())
+            await run_evaluation(reason="exception")
             await ctx.room.disconnect()
 
     # Wire conclude callback into function context for question-completion trigger
@@ -420,5 +426,6 @@ if __name__ == "__main__":
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
             num_idle_processes=int(os.getenv("NUM_IDLE_PROCESSES", "1")),
+            shutdown_process_timeout=float(os.getenv("SHUTDOWN_PROCESS_TIMEOUT", "60.0")),
         )
     )
