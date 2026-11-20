@@ -1,4 +1,5 @@
 import os
+import json
 import asyncio
 import logging
 from dotenv import load_dotenv
@@ -19,8 +20,7 @@ from schemas import LocaleEnum
 from orchestrator import InterviewOrchestrator
 from prompts import get_interviewer_instructions, get_wrap_up_instructions
 from evaluator import generate_evaluation_report
-from session_store import RedisSessionStore
-from tasks import dispatch_evaluation_task
+from session_store import SessionStore
 
 # Load environment configuration
 load_dotenv()
@@ -45,7 +45,7 @@ def prewarm(proc: JobProcess):
 
 
 class InterviewFunctionContext(FunctionContext):
-    """LiveKit FunctionContext providing LLM tools for state-orchestrated interviews."""
+    """LiveKit FunctionContext providing LLM tools for linear 3-question interviews."""
 
     def __init__(
         self,
@@ -63,10 +63,10 @@ class InterviewFunctionContext(FunctionContext):
         self.conclude_callback = conclude_callback
 
     @ai_callable(
-        description="Call this function when the candidate has adequately satisfied the required mandate criteria for the current question, OR when maximum probing attempts have been exhausted and it is time to move to the next question."
+        description="Call this function as soon as the candidate has provided an answer to the current question, to transition immediately to the next question."
     )
     async def advance_to_next_question(self) -> str:
-        """Advance the interview state machine to the next question or conclude the session."""
+        """Advance the interview to the next question or trigger conclusion if on the last question."""
         next_q = self.orchestrator.advance_question()
         logger.info(
             f"State Machine Transition: {self.orchestrator.get_progress_summary()}"
@@ -105,7 +105,7 @@ class InterviewFunctionContext(FunctionContext):
             return f"Advanced to Question {self.orchestrator.current_idx + 1}: {next_q.question_text}"
         else:
             # All questions completed (e.g. after concluding the 3rd question)
-            logger.info("All interview stages concluded. Initiating graceful wrap-up.")
+            logger.info("All interview questions concluded. Initiating graceful wrap-up.")
             if self.conclude_callback:
                 asyncio.create_task(self.conclude_callback(reason="completed"))
             elif self.eval_callback:
@@ -146,8 +146,8 @@ async def entrypoint(ctx: JobContext):
     interview_locale = os.getenv("INTERVIEW_LOCALE", "en-US")
     role_title = os.getenv("ROLE_TITLE", "Senior Machine Learning Engineer")
 
-    # Initialize Redis session store (WAL, Crash recovery, & Custom Questions)
-    session_store = RedisSessionStore()
+    # Local disk session store for custom resume questions
+    session_store = SessionStore()
 
     # Bridge: Load personalized resume questions if available
     custom_data = session_store.load_custom_questions(session_id or candidate_id)
@@ -164,17 +164,13 @@ async def entrypoint(ctx: JobContext):
         f"Initializing Interviewer with {model_name} | Voice: {voice_name} | Locale: {interview_locale} | Role: {role_title}"
     )
 
-    # Initialize State Machine Orchestrator with custom questions if available
+    # Initialize State Machine Orchestrator with questions
     orchestrator = InterviewOrchestrator(
         candidate_id=candidate_id,
         role_title=role_title,
         locale=interview_locale,
         questions=custom_questions,
-        session_store=session_store,
     )
-
-    # Check if this candidate was interrupted and can be resumed from Redis
-    resumed = orchestrator.restore_from_store()
 
     # Initialize Gemini Realtime model
     realtime_model = google.realtime.RealtimeModel(
@@ -196,7 +192,7 @@ async def entrypoint(ctx: JobContext):
         total_q=len(orchestrator.questions),
     )
 
-    # Evaluation coordinator
+    # Direct in-process evaluation coordinator (zero Celery, zero Redis)
     eval_lock = asyncio.Lock()
     eval_completed = False
 
@@ -208,7 +204,7 @@ async def entrypoint(ctx: JobContext):
             eval_completed = True
 
         logger.info(
-            f"Initiating evaluation pipeline for {orchestrator.candidate_id}..."
+            f"Initiating direct in-process evaluation for {orchestrator.candidate_id}..."
         )
         try:
             # Sync fallback turns if live transcription was silent
@@ -221,22 +217,9 @@ async def entrypoint(ctx: JobContext):
                     if txt:
                         orchestrator.append_transcript(str(r), str(txt))
 
-            # Strategy 1: Attempt Celery decoupled async task dispatch
-            task_id = dispatch_evaluation_task(
-                candidate_id=orchestrator.candidate_id,
-                role_title=orchestrator.role_title,
-                locale=orchestrator.locale,
-                transcript_turns=orchestrator.transcript,
-                questions_data=orchestrator.questions,
-            )
-
-            if task_id:
-                logger.info(f"✅ Evaluation delegated to Celery task: {task_id}")
-                return
-
-            # Strategy 2: Graceful fallback to direct in-process evaluation if Celery is not active
-            logger.info("Celery unavailable; executing in-process evaluation fallback...")
+            logger.info("Executing evaluation with Gemini 2.5 Flash...")
             await generate_evaluation_report(orchestrator)
+            logger.info(f"✅ Evaluation report completed and saved for {orchestrator.candidate_id}!")
         except Exception as e:
             logger.error(
                 f"Error during post-interview evaluation report generation: {e}",
@@ -252,14 +235,14 @@ async def entrypoint(ctx: JobContext):
     # Configure tool list for Agent
     tools = [fnc_ctx.advance_to_next_question]
 
-    # Initialize Agent and Session
+    # Initialize Agent and Session with tools registered
     agent = Agent(instructions=initial_instructions, tools=tools)
     fnc_ctx.agent = agent
 
     session = AgentSession(llm=realtime_model, tools=tools)
     fnc_ctx.session = session
 
-    # Hook real-time transcript capture (syncs to orchestrator + Redis WAL)
+    # Hook real-time transcript capture (pure in-memory)
     @session.on("user_input_transcribed")
     def on_user_transcribed(event):
         try:
@@ -300,7 +283,7 @@ async def entrypoint(ctx: JobContext):
             is_concluding = True
 
         logger.info(f"Conclusion initiated for {candidate_id} (reason: {reason}). Delivering closing remarks...")
-        
+
         # 1. Notify client that conclusion has started so UI immediately enters concluding state
         try:
             start_packet = json.dumps({"type": "INTERVIEW_CONCLUDING", "reason": reason}).encode("utf-8")
@@ -343,7 +326,7 @@ async def entrypoint(ctx: JobContext):
             try:
                 await asyncio.wait_for(handle, timeout=8.0)
             except Exception as he:
-                logger.warning(f"Speech handle wait completed with: {he}")
+                logger.warning(f"Speech handle wait completed: {he}")
                 await asyncio.sleep(2.0)
 
             # 4. Notify client that conclusion audio is finished -> triggers instant UI redirection
@@ -357,8 +340,7 @@ async def entrypoint(ctx: JobContext):
             except Exception as pe:
                 logger.warning(f"Could not publish conclusion ack: {pe}")
 
-            # 5. Non-blocking evaluation dispatch & Immediate Room Disconnect
-            # Evaluation runs in background; candidate is immediately disconnected and routed to report view
+            # 5. Non-blocking in-process evaluation dispatch & Immediate Room Disconnect
             asyncio.create_task(run_evaluation())
             await ctx.room.disconnect()
         except Exception as e:
@@ -407,18 +389,8 @@ async def entrypoint(ctx: JobContext):
     # Allow WebRTC jitter buffer to stabilize before streaming audio
     await asyncio.sleep(0.6)
 
-    # Greeting: Handle session resume vs fresh start (natural greeting without meta-talk)
-    if resumed and active_q:
-        logger.info(f"Delivering resume greeting for {candidate_id} on Question {orchestrator.current_idx + 1}")
-        await session.generate_reply(
-            instructions=(
-                f"Warmly welcome the candidate back to the {orchestrator.role_title} interview after a brief interruption. "
-                f"Briefly reassure them that their prior progress was saved, and pick right back up on Question {orchestrator.current_idx + 1}: "
-                f"'{active_q.question_text}'."
-            )
-        )
-    elif active_q:
-        # Natural, direct opening without meta-talk about question counts, scripts, or phases
+    # Natural, direct opening without meta-talk about question counts, scripts, or phases
+    if active_q:
         logger.info(f"Delivering natural interview opening for {candidate_id}")
         await session.generate_reply(
             instructions=(
@@ -431,7 +403,6 @@ async def entrypoint(ctx: JobContext):
             )
         )
     else:
-        # Fallback opening
         await session.generate_reply(
             instructions=(
                 f"Warmly welcome the candidate to the {orchestrator.role_title} interview and ask if they are ready to begin."
@@ -444,7 +415,5 @@ if __name__ == "__main__":
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
-            num_idle_processes=1,
-            initialize_process_timeout=60.0,
         )
     )

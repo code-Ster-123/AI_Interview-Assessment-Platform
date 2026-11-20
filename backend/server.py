@@ -36,13 +36,11 @@ EVALUATIONS_DIR = os.path.join(os.path.dirname(__file__), "evaluations")
 @app.get("/")
 def health_check():
     has_keys = bool(LIVEKIT_API_KEY and LIVEKIT_API_SECRET and LIVEKIT_URL)
-    store = RedisSessionStore()
     return {
         "status": "online",
         "service": "LiveKit Voice Agent Backend",
         "livekit_configured": has_keys,
         "livekit_url": LIVEKIT_URL if has_keys else "Not configured in .env",
-        "redis_connected": store.is_available,
     }
 
 
@@ -216,64 +214,7 @@ def get_evaluation_status(candidate_id: str, since: Optional[float] = None):
                     "filename": latest_file,
                 }
 
-    # 2. Check Redis session state if available
-    store = RedisSessionStore()
-    if store.is_available:
-        saved = store.load_session(candidate_id)
-        if saved:
-            return {
-                "candidate_id": candidate_id,
-                "status": saved.get("status", "IN_PROGRESS"),
-                "current_idx": saved.get("current_idx", 0),
-                "probe_count": saved.get("probe_count", 0),
-                "turns_count": len(saved.get("transcript", [])),
-            }
-
     return {"candidate_id": candidate_id, "status": "IN_PROGRESS"}
-
-
-@app.get("/api/evaluations/events")
-async def evaluation_events_stream():
-    """
-    Server-Sent Events (SSE) endpoint streaming real-time evaluation events from Redis Pub/Sub.
-    Enables zero-polling instant UI updates when Celery completes the evaluation.
-    """
-    store = RedisSessionStore()
-
-    if not store.is_available:
-        async def fallback_stream():
-            yield "data: {\"event\": \"connected\", \"redis_active\": false}\n\n"
-        return StreamingResponse(
-            fallback_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
-        )
-
-    async def event_generator():
-        pubsub = store.client.pubsub()
-        pubsub.subscribe("interview:eval_events")
-        yield "data: {\"event\": \"connected\", \"redis_active\": true}\n\n"
-        try:
-            while True:
-                msg = await asyncio.to_thread(pubsub.get_message, timeout=1.0)
-                if msg and msg["type"] == "message":
-                    yield f"data: {msg['data']}\n\n"
-                else:
-                    yield ": ping\n\n"
-                await asyncio.sleep(1.0)
-        except asyncio.CancelledError:
-            pubsub.unsubscribe("interview:eval_events")
-            pubsub.close()
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
 
 
 @app.get("/api/evaluations")
