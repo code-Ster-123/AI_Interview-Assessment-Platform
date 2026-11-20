@@ -143,8 +143,8 @@ async def entrypoint(ctx: JobContext):
             logger.warning(f"Could not parse participant metadata: {e}")
 
     # Model and Voice configurations
-    raw_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
-    model_name = raw_model.strip().strip('"').strip("'") if raw_model else "gemini-2.5-flash-native-audio-preview-12-2025"
+    raw_model = os.getenv("GEMINI_MODEL", "gemini-3.8-live")
+    model_name = raw_model.strip().strip('"').strip("'") if raw_model else "gemini-3.8-live"
     voice_name = (os.getenv("GEMINI_VOICE", "Aoede") or "Aoede").strip().strip('"').strip("'")
     interview_locale = (os.getenv("INTERVIEW_LOCALE", "en-US") or "en-US").strip().strip('"').strip("'")
     role_title = (os.getenv("ROLE_TITLE", "Senior Machine Learning Engineer") or "Senior Machine Learning Engineer").strip().strip('"').strip("'")
