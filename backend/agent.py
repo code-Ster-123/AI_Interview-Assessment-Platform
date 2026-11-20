@@ -121,7 +121,8 @@ async def entrypoint(ctx: JobContext):
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
 
     # Verify Gemini API key is present
-    gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    raw_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    gemini_key = raw_key.strip().strip('"').strip("'") if raw_key else None
     if not gemini_key:
         logger.error("GEMINI_API_KEY is not set. Please set it in backend/.env")
         return
@@ -142,10 +143,11 @@ async def entrypoint(ctx: JobContext):
             logger.warning(f"Could not parse participant metadata: {e}")
 
     # Model and Voice configurations
-    model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-live")
-    voice_name = os.getenv("GEMINI_VOICE", "Aoede")
-    interview_locale = os.getenv("INTERVIEW_LOCALE", "en-US")
-    role_title = os.getenv("ROLE_TITLE", "Senior Machine Learning Engineer")
+    raw_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+    model_name = raw_model.strip().strip('"').strip("'") if raw_model else "gemini-2.5-flash-native-audio-preview-12-2025"
+    voice_name = (os.getenv("GEMINI_VOICE", "Aoede") or "Aoede").strip().strip('"').strip("'")
+    interview_locale = (os.getenv("INTERVIEW_LOCALE", "en-US") or "en-US").strip().strip('"').strip("'")
+    role_title = (os.getenv("ROLE_TITLE", "Senior Machine Learning Engineer") or "Senior Machine Learning Engineer").strip().strip('"').strip("'")
 
     # Local disk session store for custom resume questions
     session_store = SessionStore()
