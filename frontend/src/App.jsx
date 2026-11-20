@@ -19,7 +19,9 @@ const AUDIO_CAPTURE_CONSTRAINTS = {
 };
 
 function App() {
-  const [backendUrl, setBackendUrl] = useState("http://localhost:8080");
+  const [backendUrl, setBackendUrl] = useState(
+    import.meta.env.VITE_BACKEND_URL || "http://localhost:8080"
+  );
   const [roomName, setRoomName] = useState("gemini-voice-room");
   const [identity, setIdentity] = useState(`candidate-${Math.floor(Math.random() * 1000)}`);
 
