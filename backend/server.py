@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import uuid
 import asyncio
@@ -42,6 +43,56 @@ def health_check():
         "livekit_configured": has_keys,
         "livekit_url": LIVEKIT_URL if has_keys else "Not configured in .env",
     }
+
+
+@app.get("/api/debug/test-gemini-live")
+async def debug_test_gemini_live():
+    from google import genai
+    import livekit.plugins.google as lk_google
+
+    raw_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    sanitized_key = raw_key.strip().strip('"').strip("'") if raw_key else None
+    model_name = (os.getenv("GEMINI_MODEL") or "gemini-3.8-live").strip().strip('"').strip("'")
+
+    key_preview = f"{sanitized_key[:6]}...{sanitized_key[-4:]}" if sanitized_key and len(sanitized_key) > 10 else "MISSING"
+
+    results = {
+        "model_configured": model_name,
+        "key_preview": key_preview,
+        "python_version": sys.version,
+        "tests": {},
+    }
+
+    # Test 1: Direct google-genai Client Live connect
+    try:
+        client = genai.Client(api_key=sanitized_key)
+        results["client_base_ws"] = str(client._api_client._websocket_base_url())
+        results["client_api_version"] = str(client._api_client._http_options.api_version)
+        results["client_vertexai"] = bool(client._api_client.vertexai)
+
+        async with client.aio.live.connect(model=model_name) as session:
+            results["tests"]["direct_genai_live"] = "SUCCESS"
+    except Exception as e:
+        results["tests"]["direct_genai_live"] = f"FAILED: {type(e).__name__}: {str(e)}"
+
+    # Test 2: livekit-plugins-google RealtimeModel session connect
+    try:
+        rt_model = lk_google.realtime.RealtimeModel(
+            model=model_name,
+            api_key=sanitized_key,
+        )
+        rt_session = rt_model.create_session()
+        cfg = rt_session._build_connect_config()
+        results["rt_session_opts_model"] = str(rt_session._opts.model)
+        results["rt_session_api_version"] = str(getattr(rt_session._opts, "api_version", None))
+
+        async with rt_session._client.aio.live.connect(model=rt_session._opts.model, config=cfg) as ws_session:
+            results["tests"]["livekit_realtime_model"] = "SUCCESS"
+        await rt_session.aclose()
+    except Exception as e:
+        results["tests"]["livekit_realtime_model"] = f"FAILED: {type(e).__name__}: {str(e)}"
+
+    return results
 
 
 @app.post("/api/resume/generate-questions")
