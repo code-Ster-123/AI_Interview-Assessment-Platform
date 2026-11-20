@@ -63,34 +63,38 @@ async def debug_test_gemini_live():
         "tests": {},
     }
 
-    # Test 1: Direct google-genai Client Live connect
+    # Test 1: Direct google-genai Client Live connect with explicit v1beta
     try:
-        client = genai.Client(api_key=sanitized_key)
+        from google.genai import types
+        client = genai.Client(
+            api_key=sanitized_key,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         results["client_base_ws"] = str(client._api_client._websocket_base_url())
         results["client_api_version"] = str(client._api_client._http_options.api_version)
         results["client_vertexai"] = bool(client._api_client.vertexai)
 
         async with client.aio.live.connect(model=model_name) as session:
-            results["tests"]["direct_genai_live"] = "SUCCESS"
+            results["tests"]["direct_genai_live_v1beta"] = "SUCCESS"
     except Exception as e:
-        results["tests"]["direct_genai_live"] = f"FAILED: {type(e).__name__}: {str(e)}"
+        results["tests"]["direct_genai_live_v1beta"] = f"FAILED: {type(e).__name__}: {str(e)}"
 
-    # Test 2: livekit-plugins-google RealtimeModel session connect
+    # Test 2: livekit RealtimeModel with api_version="v1beta"
     try:
+        from google.genai import types
         rt_model = lk_google.realtime.RealtimeModel(
             model=model_name,
             api_key=sanitized_key,
+            http_options=types.HttpOptions(api_version="v1beta"),
         )
-        rt_session = rt_model.create_session()
-        cfg = rt_session._build_connect_config()
-        results["rt_session_opts_model"] = str(rt_session._opts.model)
-        results["rt_session_api_version"] = str(getattr(rt_session._opts, "api_version", None))
-
-        async with rt_session._client.aio.live.connect(model=rt_session._opts.model, config=cfg) as ws_session:
-            results["tests"]["livekit_realtime_model"] = "SUCCESS"
-        await rt_session.aclose()
+        # Check if session connects
+        session_obj = lk_google.realtime.realtime_api.RealtimeSession(rt_model)
+        cfg = session_obj._build_connect_config()
+        async with session_obj._client.aio.live.connect(model=session_obj._opts.model, config=cfg) as ws_session:
+            results["tests"]["livekit_realtime_model_v1beta"] = "SUCCESS"
+        await session_obj._close_active_session()
     except Exception as e:
-        results["tests"]["livekit_realtime_model"] = f"FAILED: {type(e).__name__}: {str(e)}"
+        results["tests"]["livekit_realtime_model_v1beta"] = f"FAILED: {type(e).__name__}: {str(e)}"
 
     return results
 

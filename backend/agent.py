@@ -175,11 +175,14 @@ async def entrypoint(ctx: JobContext):
         questions=custom_questions,
     )
 
-    # Initialize Gemini Realtime model
+    # Initialize Gemini Realtime model with explicit v1beta api_version
+    from google.genai import types as genai_types
+
     realtime_model = google.realtime.RealtimeModel(
         model=model_name,
         voice=voice_name,
         api_key=gemini_key,
+        http_options=genai_types.HttpOptions(api_version="v1beta"),
     )
 
     # Active question & instructions
