@@ -188,10 +188,11 @@ def create_token(
 
 
 @app.get("/api/evaluations/status/{candidate_id}")
-def get_evaluation_status(candidate_id: str):
+def get_evaluation_status(candidate_id: str, since: Optional[float] = None):
     """
     Checks the real-time processing status of a candidate's evaluation
     via disk reports and Redis session state.
+    If 'since' timestamp is provided, only reports created/modified at or after 'since' are returned.
     """
     # 1. Check if finalized report exists on disk
     if os.path.exists(EVALUATIONS_DIR):
@@ -204,11 +205,16 @@ def get_evaluation_status(candidate_id: str):
                 key=lambda f: os.path.getmtime(os.path.join(EVALUATIONS_DIR, f)),
                 reverse=True,
             )
-            return {
-                "candidate_id": candidate_id,
-                "status": "COMPLETED",
-                "filename": matching_files[0],
-            }
+            latest_file = matching_files[0]
+            latest_mtime = os.path.getmtime(os.path.join(EVALUATIONS_DIR, latest_file))
+
+            # Only return as completed if generated during/after this specific interview session
+            if since is None or latest_mtime >= (since - 2.0):
+                return {
+                    "candidate_id": candidate_id,
+                    "status": "COMPLETED",
+                    "filename": latest_file,
+                }
 
     # 2. Check Redis session state if available
     store = RedisSessionStore()
@@ -223,7 +229,7 @@ def get_evaluation_status(candidate_id: str):
                 "turns_count": len(saved.get("transcript", [])),
             }
 
-    return {"candidate_id": candidate_id, "status": "NOT_FOUND"}
+    return {"candidate_id": candidate_id, "status": "IN_PROGRESS"}
 
 
 @app.get("/api/evaluations/events")

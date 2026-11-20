@@ -33,6 +33,7 @@ function App() {
   const [currentReport, setCurrentReport] = useState(null);
   const [availableReports, setAvailableReports] = useState([]);
   const [loadingReport, setLoadingReport] = useState(false);
+  const [sessionStartTime, setSessionStartTime] = useState(null);
 
   // Bridge state: Stores custom question bank generated from resume
   const [customSession, setCustomSession] = useState(null);
@@ -40,6 +41,10 @@ function App() {
   const connectToAgent = async () => {
     setIsLoading(true);
     setError(null);
+    setCurrentReport(null); // Clear previous reports before joining call
+    const now = Date.now() / 1000;
+    setSessionStartTime(now);
+
     try {
       const trimmedBackend = backendUrl.replace(/\/+$/, "");
       const sessionParam = customSession?.sessionId
@@ -69,21 +74,22 @@ function App() {
     }
   };
 
-  const pollAndLoadEvaluation = async (candidateIdentity) => {
+  const pollAndLoadEvaluation = async (candidateIdentity, startTime) => {
     setLoadingReport(true);
+    setCurrentReport(null); // Never display a stale report while waiting
     setError(null);
     const trimmedBackend = backendUrl.replace(/\/+$/, "");
 
-    // Poll every 1.5s for up to 18 attempts (~27 seconds max)
+    // Poll every 1.5s for up to 30 attempts (~45 seconds max)
     let attempts = 0;
-    const maxAttempts = 18;
+    const maxAttempts = 30;
 
     while (attempts < maxAttempts) {
       attempts++;
       try {
-        // 1. Check if specific candidate status is completed
+        const sinceParam = startTime ? `?since=${startTime}` : "";
         const statusRes = await fetch(
-          `${trimmedBackend}/api/evaluations/status/${encodeURIComponent(candidateIdentity)}`
+          `${trimmedBackend}/api/evaluations/status/${encodeURIComponent(candidateIdentity)}${sinceParam}`
         );
         if (statusRes.ok) {
           const statusData = await statusRes.json();
@@ -102,23 +108,6 @@ function App() {
             }
           }
         }
-
-        // 2. Also check /api/evaluations/latest
-        const latestRes = await fetch(`${trimmedBackend}/api/evaluations/latest`);
-        if (latestRes.ok) {
-          const latestData = await latestRes.json();
-          if (
-            latestData?.report?.candidate_id === candidateIdentity ||
-            attempts >= 3 // If several seconds passed, accept latest report
-          ) {
-            const listRes = await fetch(`${trimmedBackend}/api/evaluations`);
-            const listData = listRes.ok ? await listRes.json() : [];
-            setCurrentReport(latestData.report);
-            setAvailableReports(listData);
-            setLoadingReport(false);
-            return;
-          }
-        }
       } catch (err) {
         console.warn("Polling evaluation error:", err);
       }
@@ -126,57 +115,32 @@ function App() {
       await new Promise((resolve) => setTimeout(resolve, 1500));
     }
 
-    // Fallback if polling timed out: attempt one final fetch of latest report
-    try {
-      const latestRes = await fetch(`${trimmedBackend}/api/evaluations/latest`);
-      if (latestRes.ok) {
-        const latestData = await latestRes.json();
-        const listRes = await fetch(`${trimmedBackend}/api/evaluations`);
-        setCurrentReport(latestData.report);
-        setAvailableReports(listRes.ok ? await listRes.json() : []);
-      } else {
-        setError("Evaluation report is still generating. Click 'Evaluation' in a moment to refresh.");
-      }
-    } catch (e) {
-      setError("Evaluation report is still generating. Click 'Evaluation' in a moment to refresh.");
-    } finally {
-      setLoadingReport(false);
-    }
+    setLoadingReport(false);
+    setError("Evaluation report is still generating in the background. Please wait a moment and refresh.");
   };
 
   const handleDisconnect = async () => {
     const candidateIdentity = identity;
+    const startTime = sessionStartTime || (Date.now() / 1000 - 90);
     setToken(null);
     setLivekitUrl(null);
+    setCurrentReport(null); // Clear previous reports immediately
     setViewMode("evaluation");
-    await pollAndLoadEvaluation(candidateIdentity);
+    await pollAndLoadEvaluation(candidateIdentity, startTime);
   };
 
-  const loadLatestReport = async () => {
-    setLoadingReport(true);
-    setError(null);
+  const handleOpenEvaluationTab = async () => {
+    setViewMode("evaluation");
+    // Refresh history list for manual selection, but DO NOT overwrite currentReport with stale data
     try {
       const trimmedBackend = backendUrl.replace(/\/+$/, "");
-      const [latestRes, listRes] = await Promise.all([
-        fetch(`${trimmedBackend}/api/evaluations/latest`),
-        fetch(`${trimmedBackend}/api/evaluations`),
-      ]);
-
-      if (!latestRes.ok) {
-        throw new Error("No evaluation report found yet. Complete an interview first!");
+      const listRes = await fetch(`${trimmedBackend}/api/evaluations`);
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        setAvailableReports(listData);
       }
-
-      const latestData = await latestRes.json();
-      const listData = listRes.ok ? await listRes.json() : [];
-
-      setCurrentReport(latestData.report);
-      setAvailableReports(listData);
-      setViewMode("evaluation");
-    } catch (err) {
-      console.error("Error loading evaluation:", err);
-      setError(err.message || "Failed to load evaluation report.");
-    } finally {
-      setLoadingReport(false);
+    } catch (e) {
+      console.warn("Could not load reports list:", e);
     }
   };
 
@@ -240,7 +204,7 @@ function App() {
             </button>
             <button
               className={`nav-tab ${viewMode === "evaluation" ? "active" : ""}`}
-              onClick={loadLatestReport}
+              onClick={handleOpenEvaluationTab}
               disabled={loadingReport}
               title="View Post-Interview Hiring Reports"
             >

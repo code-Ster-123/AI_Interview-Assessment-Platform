@@ -119,9 +119,38 @@ export function EvaluationReportView({
   if (!report) {
     return (
       <div className="eval-container" style={{ textAlign: "center", padding: "4rem 1rem" }}>
-        <p style={{ color: "#94a3b8", marginBottom: "1rem" }}>No evaluation report selected.</p>
+        <Award size={48} style={{ color: "#64748b", margin: "0 auto 1rem auto" }} />
+        <h2 style={{ color: "#f8fafc", marginBottom: "0.5rem" }}>No Evaluation Report Active</h2>
+        <p style={{ color: "#94a3b8", marginBottom: "1.5rem" }}>
+          Complete an interview session to generate a fresh evaluation, or select a previous report below:
+        </p>
+        {allReports && allReports.length > 0 && (
+          <div style={{ maxWidth: 360, margin: "0 auto 1.5rem auto" }}>
+            <select
+              className="history-select"
+              onChange={(e) => onSelectReport && onSelectReport(e.target.value)}
+              defaultValue=""
+              style={{
+                width: "100%",
+                padding: "0.6rem 1rem",
+                borderRadius: "8px",
+                background: "#1e293b",
+                color: "#f1f5f9",
+                border: "1px solid #334155",
+                fontSize: "0.85rem",
+              }}
+            >
+              <option value="" disabled>-- Select Previous Report from History --</option>
+              {allReports.map((r) => (
+                <option key={r.filename} value={r.filename}>
+                  {r.candidate_id} ({r.role_title || "Report"})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <button className="btn-secondary" onClick={onBack}>
-          <ArrowLeft size={16} /> Back to Interview
+          <ArrowLeft size={16} /> Back to Setup
         </button>
       </div>
     );
