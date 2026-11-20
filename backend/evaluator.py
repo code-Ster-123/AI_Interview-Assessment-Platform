@@ -21,14 +21,19 @@ def evaluate_interview_data(
     questions_data: List[Union[QuestionItem, Dict[str, Any]]],
 ) -> FinalInterviewReport:
     """
-    Synchronous core evaluation function using gemini-2.5-flash with structured JSON output.
+    Synchronous core evaluation function using the same model as resume generation
+    (default: gemini-3.1-flash-lite) with structured JSON output.
     Can be run directly or inside a Celery background worker task.
     """
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    raw_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    api_key = raw_key.strip().strip('"').strip("'") if raw_key else None
     if not api_key:
         raise ValueError("GEMINI_API_KEY is not set in environment or backend/.env")
 
     client = genai.Client(api_key=api_key)
+
+    eval_model = (os.getenv("EVALUATION_MODEL") or os.getenv("RESUME_MODEL", "gemini-3.1-flash-lite")).strip().strip('"').strip("'")
+    fallback_model = (os.getenv("RESUME_FALLBACK_MODEL", "gemini-2.5-flash")).strip().strip('"').strip("'")
 
     # Normalize transcript turns
     formatted_turns = []
@@ -85,11 +90,11 @@ INSTRUCTIONS:
 5. Provide a concise, hiring-manager-ready executive summary and recommendation (STRONG HIRE, HIRE, LEAN HIRE, NO HIRE).
 """
 
-    logger.info(f"Starting post-interview evaluation with gemini-2.5-flash for candidate: {candidate_id}...")
+    logger.info(f"Starting post-interview evaluation with {eval_model} for candidate: {candidate_id}...")
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=eval_model,
             contents=evaluation_prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -99,9 +104,9 @@ INSTRUCTIONS:
         )
         report_data = FinalInterviewReport.model_validate_json(response.text)
     except Exception as e:
-        logger.error(f"Structured evaluation error with gemini-2.5-flash: {e}. Retrying with raw JSON extraction...")
+        logger.error(f"Structured evaluation error with {eval_model}: {e}. Retrying with fallback model {fallback_model}...")
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=fallback_model,
             contents=f"{evaluation_prompt}\n\nRespond with valid JSON matching the FinalInterviewReport schema.",
             config=types.GenerateContentConfig(response_mime_type="application/json"),
         )

@@ -224,7 +224,8 @@ async def entrypoint(ctx: JobContext):
                     if txt:
                         orchestrator.append_transcript(str(r), str(txt))
 
-            logger.info("Executing evaluation with Gemini 2.5 Flash...")
+            eval_model_name = (os.getenv("EVALUATION_MODEL") or os.getenv("RESUME_MODEL", "gemini-3.1-flash-lite")).strip().strip('"').strip("'")
+            logger.info(f"Executing evaluation with {eval_model_name}...")
             await generate_evaluation_report(orchestrator)
             logger.info(f"✅ Evaluation report completed and saved for {orchestrator.candidate_id}!")
         except Exception as e:
