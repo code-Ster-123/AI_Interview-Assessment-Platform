@@ -44,6 +44,16 @@ export function VoiceRoom({ onDisconnect }) {
 
     setIsConcluding(true);
 
+    // Mute candidate mic immediately so ambient noise doesn't interrupt closing remarks
+    if (room?.localParticipant) {
+      try {
+        room.localParticipant.setMicrophoneEnabled(false);
+        setMicActive(false);
+      } catch (me) {
+        console.warn("Could not mute microphone:", me);
+      }
+    }
+
     // Send signal to Voice Agent to speak a warm concluding goodbye
     if (room?.localParticipant) {
       try {
@@ -54,11 +64,11 @@ export function VoiceRoom({ onDisconnect }) {
       }
     }
 
-    // Graceful timeout: auto-disconnect after conclusion speech completes
+    // Graceful safety timeout: auto-disconnect if agent doesn't send completion ack
     setTimeout(() => {
       if (room) room.disconnect();
       if (onDisconnect) onDisconnect();
-    }, 6500);
+    }, 9000);
   };
 
   // Sync mic active state
@@ -103,6 +113,14 @@ export function VoiceRoom({ onDisconnect }) {
         const data = JSON.parse(text);
         if (data.type === "INTERVIEW_CONCLUDING") {
           setIsConcluding(true);
+          if (room?.localParticipant) {
+            try {
+              room.localParticipant.setMicrophoneEnabled(false);
+              setMicActive(false);
+            } catch (me) {
+              console.warn("Could not mute microphone:", me);
+            }
+          }
           return;
         }
         if (data.type === "CONCLUSION_COMPLETED") {

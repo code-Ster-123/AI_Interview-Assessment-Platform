@@ -322,6 +322,7 @@ async def entrypoint(ctx: JobContext):
                     f"Wish them a wonderful day. Keep it concise, friendly, professional, and natural (1 to 2 sentences). "
                     f"Do NOT ask any further questions."
                 )
+                user_prompt = "All interview questions are finished. Please deliver your warm closing remarks aloud now."
             else:
                 close_prompt = (
                     f"The candidate has concluded the interview. Warmly thank them for their time and thoughtful responses today "
@@ -329,11 +330,21 @@ async def entrypoint(ctx: JobContext):
                     f"Let them know that their evaluation report is now being finalized and wish them a great day. "
                     f"Keep it concise, friendly, and natural (1 to 2 sentences). Do NOT ask any further questions."
                 )
+                user_prompt = "The interview has been concluded. Please speak your warm concluding remarks aloud now."
 
-            await session.generate_reply(instructions=close_prompt)
+            # Generate reply with active turn prompt and interruptions locked off
+            handle = session.generate_reply(
+                instructions=close_prompt,
+                user_input=user_prompt,
+                allow_interruptions=False,
+            )
 
-            # 3. Wait for audio playback to deliver (~4.5s)
-            await asyncio.sleep(4.5)
+            # Wait for audio playback to fully deliver
+            try:
+                await asyncio.wait_for(handle, timeout=8.0)
+            except Exception as he:
+                logger.warning(f"Speech handle wait completed with: {he}")
+                await asyncio.sleep(2.0)
 
             # 4. Notify client that conclusion audio is finished -> triggers instant UI redirection
             try:
