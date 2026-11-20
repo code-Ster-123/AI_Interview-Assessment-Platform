@@ -19,9 +19,22 @@ const AUDIO_CAPTURE_CONSTRAINTS = {
 };
 
 function App() {
-  const [backendUrl, setBackendUrl] = useState(
-    import.meta.env.VITE_BACKEND_URL || "http://localhost:8080"
-  );
+  const [backendUrl, setBackendUrl] = useState(() => {
+    return (
+      localStorage.getItem("interview_backend_url") ||
+      import.meta.env.VITE_BACKEND_URL ||
+      "http://localhost:8080"
+    );
+  });
+
+  const handleUpdateBackendUrl = (newUrl) => {
+    const trimmed = (newUrl || "").trim().replace(/\/+$/, "");
+    if (trimmed) {
+      setBackendUrl(trimmed);
+      localStorage.setItem("interview_backend_url", trimmed);
+    }
+  };
+
   const [roomName, setRoomName] = useState("gemini-voice-room");
   const [identity, setIdentity] = useState(`candidate-${Math.floor(Math.random() * 1000)}`);
 
@@ -240,6 +253,7 @@ function App() {
         {viewMode === "assessment" && (
           <ResumeQuestionGenerator
             backendUrl={backendUrl}
+            onUpdateBackendUrl={handleUpdateBackendUrl}
             onStartInterview={handleStartInterviewWithResume}
           />
         )}

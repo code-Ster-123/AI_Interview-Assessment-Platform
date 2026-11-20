@@ -24,6 +24,7 @@ const STAGES = [
 
 export function ResumeQuestionGenerator({
   backendUrl = "http://localhost:8080",
+  onUpdateBackendUrl,
   onStartInterview,
 }) {
   const [file, setFile] = useState(null);
@@ -115,6 +116,17 @@ export function ResumeQuestionGenerator({
         throw new Error(errorData.detail || `Server returned HTTP ${response.status}`);
       }
 
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        const textPreview = await response.text();
+        if (textPreview.includes("<!doctype") || textPreview.includes("<html")) {
+          throw new Error(
+            `Backend URL '${trimmedBackend}' returned HTML instead of API JSON. Ensure your frontend's VITE_BACKEND_URL is set to your Railway Python backend domain (e.g. https://backend-production-xxxx.up.railway.app), not the frontend domain.`
+          );
+        }
+        throw new Error(`Server returned non-JSON content (${contentType}).`);
+      }
+
       const data = await response.json();
       if (!data.questions || data.questions.length === 0) {
         throw new Error("No questions returned by the generation engine.");
@@ -173,6 +185,36 @@ export function ResumeQuestionGenerator({
           Upload a candidate resume (PDF) to extract a structured profile and generate exactly
           three grounded, role-calibrated interview questions.
         </p>
+
+        {/* Backend API Target Bar */}
+        <div style={{ marginTop: "12px", display: "inline-flex", alignItems: "center", gap: "8px", background: "rgba(15, 23, 42, 0.8)", border: "1px solid rgba(148, 163, 184, 0.2)", borderRadius: "9999px", padding: "4px 14px", fontSize: "0.8rem", color: "#94a3b8" }}>
+          <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: (backendUrl.includes("localhost") && typeof window !== "undefined" && window.location.hostname !== "localhost") || (typeof window !== "undefined" && backendUrl.replace(/\/+$/, "") === window.location.origin) ? "#f59e0b" : "#10b981" }} />
+          <span>Backend: <strong style={{ color: "#38bdf8", fontFamily: "monospace" }}>{backendUrl}</strong></span>
+          {onUpdateBackendUrl && (
+            <button
+              onClick={() => {
+                const entered = window.prompt("Enter your deployed Railway Python Backend URL (e.g. https://backend-production-xxxx.up.railway.app):", backendUrl);
+                if (entered !== null) onUpdateBackendUrl(entered);
+              }}
+              style={{ background: "none", border: "none", color: "#a78bfa", textDecoration: "underline", cursor: "pointer", marginLeft: "4px", fontSize: "0.8rem" }}
+              title="Click to change target backend URL"
+            >
+              Change
+            </button>
+          )}
+        </div>
+
+        {/* Warning if misconfigured */}
+        {typeof window !== "undefined" && window.location.hostname !== "localhost" && backendUrl.includes("localhost") && (
+          <div style={{ marginTop: "10px", fontSize: "0.8rem", color: "#f59e0b", background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "8px", padding: "6px 12px", display: "inline-block" }}>
+            ⚠️ Backend is currently pointing to <code>http://localhost:8080</code>. Click <strong>Change</strong> above to paste your Railway backend URL!
+          </div>
+        )}
+        {typeof window !== "undefined" && backendUrl.replace(/\/+$/, "") === window.location.origin && (
+          <div style={{ marginTop: "10px", fontSize: "0.8rem", color: "#ef4444", background: "rgba(239, 68, 68, 0.1)", border: "1px solid rgba(239, 68, 68, 0.3)", borderRadius: "8px", padding: "6px 12px", display: "inline-block" }}>
+            ⚠️ Backend URL is pointing to the <strong>frontend itself</strong>! Please click <strong>Change</strong> above and paste your separate Python backend URL.
+          </div>
+        )}
       </div>
 
       {/* Error Banner */}
