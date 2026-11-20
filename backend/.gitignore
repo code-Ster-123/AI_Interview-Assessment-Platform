@@ -12,3 +12,5 @@ __pycache__/
 # Evaluations output
 evaluations/*.json
 !evaluations/.gitkeep
+custom_questions/*.json
+!custom_questions/.gitkeep

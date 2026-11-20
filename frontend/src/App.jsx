@@ -3,7 +3,7 @@ import { LiveKitRoom } from "@livekit/components-react";
 import { VoiceRoom } from "./components/VoiceRoom";
 import { EvaluationReportView } from "./components/EvaluationReportView";
 import { ResumeQuestionGenerator } from "./components/ResumeQuestionGenerator";
-import { Mic, Radio, AlertCircle, Sparkles, FileText, ArrowLeft } from "lucide-react";
+import { Mic, Radio, AlertCircle, Sparkles, FileText, CheckCircle2, X } from "lucide-react";
 import "./App.css";
 
 const AUDIO_CAPTURE_CONSTRAINTS = {
@@ -34,13 +34,19 @@ function App() {
   const [availableReports, setAvailableReports] = useState([]);
   const [loadingReport, setLoadingReport] = useState(false);
 
+  // Bridge state: Stores custom question bank generated from resume
+  const [customSession, setCustomSession] = useState(null);
+
   const connectToAgent = async () => {
     setIsLoading(true);
     setError(null);
     try {
       const trimmedBackend = backendUrl.replace(/\/+$/, "");
+      const sessionParam = customSession?.sessionId
+        ? `&session_id=${encodeURIComponent(customSession.sessionId)}`
+        : "";
       const res = await fetch(
-        `${trimmedBackend}/api/token?room_name=${encodeURIComponent(roomName)}&identity=${encodeURIComponent(identity)}`
+        `${trimmedBackend}/api/token?room_name=${encodeURIComponent(roomName)}&identity=${encodeURIComponent(identity)}${sessionParam}`
       );
 
       if (!res.ok) {
@@ -63,9 +69,87 @@ function App() {
     }
   };
 
-  const handleDisconnect = () => {
+  const pollAndLoadEvaluation = async (candidateIdentity) => {
+    setLoadingReport(true);
+    setError(null);
+    const trimmedBackend = backendUrl.replace(/\/+$/, "");
+
+    // Poll every 1.5s for up to 18 attempts (~27 seconds max)
+    let attempts = 0;
+    const maxAttempts = 18;
+
+    while (attempts < maxAttempts) {
+      attempts++;
+      try {
+        // 1. Check if specific candidate status is completed
+        const statusRes = await fetch(
+          `${trimmedBackend}/api/evaluations/status/${encodeURIComponent(candidateIdentity)}`
+        );
+        if (statusRes.ok) {
+          const statusData = await statusRes.json();
+          if (statusData.status === "COMPLETED" && statusData.filename) {
+            const reportRes = await fetch(
+              `${trimmedBackend}/api/evaluations/${encodeURIComponent(statusData.filename)}`
+            );
+            if (reportRes.ok) {
+              const reportJson = await reportRes.json();
+              const listRes = await fetch(`${trimmedBackend}/api/evaluations`);
+              const listData = listRes.ok ? await listRes.json() : [];
+              setCurrentReport(reportJson.report);
+              setAvailableReports(listData);
+              setLoadingReport(false);
+              return;
+            }
+          }
+        }
+
+        // 2. Also check /api/evaluations/latest
+        const latestRes = await fetch(`${trimmedBackend}/api/evaluations/latest`);
+        if (latestRes.ok) {
+          const latestData = await latestRes.json();
+          if (
+            latestData?.report?.candidate_id === candidateIdentity ||
+            attempts >= 3 // If several seconds passed, accept latest report
+          ) {
+            const listRes = await fetch(`${trimmedBackend}/api/evaluations`);
+            const listData = listRes.ok ? await listRes.json() : [];
+            setCurrentReport(latestData.report);
+            setAvailableReports(listData);
+            setLoadingReport(false);
+            return;
+          }
+        }
+      } catch (err) {
+        console.warn("Polling evaluation error:", err);
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+
+    // Fallback if polling timed out: attempt one final fetch of latest report
+    try {
+      const latestRes = await fetch(`${trimmedBackend}/api/evaluations/latest`);
+      if (latestRes.ok) {
+        const latestData = await latestRes.json();
+        const listRes = await fetch(`${trimmedBackend}/api/evaluations`);
+        setCurrentReport(latestData.report);
+        setAvailableReports(listRes.ok ? await listRes.json() : []);
+      } else {
+        setError("Evaluation report is still generating. Click 'Evaluation' in a moment to refresh.");
+      }
+    } catch (e) {
+      setError("Evaluation report is still generating. Click 'Evaluation' in a moment to refresh.");
+    } finally {
+      setLoadingReport(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    const candidateIdentity = identity;
     setToken(null);
     setLivekitUrl(null);
+    setViewMode("evaluation");
+    await pollAndLoadEvaluation(candidateIdentity);
   };
 
   const loadLatestReport = async () => {
@@ -112,6 +196,14 @@ function App() {
     }
   };
 
+  const handleStartInterviewWithResume = (sessionData) => {
+    setCustomSession(sessionData);
+    if (sessionData.candidateId) {
+      setIdentity(sessionData.candidateId);
+    }
+    setViewMode("interview");
+  };
+
   return (
     <div className="app-container">
       {/* Global Header */}
@@ -144,6 +236,7 @@ function App() {
             >
               <Radio size={15} />
               <span>Voice Interview</span>
+              {customSession && <span className="active-bank-indicator-dot" title="Personalized bank loaded" />}
             </button>
             <button
               className={`nav-tab ${viewMode === "evaluation" ? "active" : ""}`}
@@ -179,7 +272,10 @@ function App() {
 
         {/* 1. Resume Assessment Question Generator View */}
         {viewMode === "assessment" && (
-          <ResumeQuestionGenerator backendUrl={backendUrl} />
+          <ResumeQuestionGenerator
+            backendUrl={backendUrl}
+            onStartInterview={handleStartInterviewWithResume}
+          />
         )}
 
         {/* 2. Hiring Evaluation Report View */}
@@ -189,6 +285,7 @@ function App() {
             onBack={() => setViewMode("assessment")}
             allReports={availableReports}
             onSelectReport={loadSpecificReport}
+            isLoading={loadingReport}
           />
         )}
 
@@ -203,6 +300,43 @@ function App() {
               <p className="card-desc">
                 Real-time duplex technical assessment with adaptive mandate probing, injection defense, and automated hiring evaluation reports.
               </p>
+
+              {/* Personalized Question Bank Active Callout */}
+              {customSession ? (
+                <div className="custom-bank-active-card">
+                  <div className="custom-bank-header">
+                    <div className="custom-bank-title">
+                      <CheckCircle2 size={16} className="bank-check-icon" />
+                      <span>Personalized Resume Question Bank Active</span>
+                    </div>
+                    <button
+                      className="clear-bank-btn"
+                      onClick={() => setCustomSession(null)}
+                      title="Revert back to default ML Engineer questions"
+                    >
+                      <X size={14} /> Clear
+                    </button>
+                  </div>
+                  <div className="custom-bank-body">
+                    Grounded in <strong>{customSession.filename}</strong> (Role: <em>{customSession.roleTitle}</em>)
+                    <div className="bank-phases-row">
+                      <span className="phase-pill situational">1. Situational</span>
+                      <span className="phase-pill behavioural">2. Behavioural</span>
+                      <span className="phase-pill technical">3. Technical</span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="default-bank-notice">
+                  <span>ℹ️ Using default question bank (Senior Machine Learning Engineer).</span>
+                  <button
+                    className="switch-to-generator-link"
+                    onClick={() => setViewMode("assessment")}
+                  >
+                    Upload Resume for Personalized Questions →
+                  </button>
+                </div>
+              )}
 
               <div className="input-group">
                 <label className="input-label">Backend Token Server URL</label>
@@ -259,7 +393,11 @@ function App() {
                 ) : (
                   <>
                     <Mic size={18} />
-                    <span>Join Voice Interview Room</span>
+                    <span>
+                      {customSession
+                        ? "Join Voice Interview (Resume Bank Loaded)"
+                        : "Join Voice Interview Room"}
+                    </span>
                   </>
                 )}
               </button>

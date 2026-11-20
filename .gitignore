@@ -66,6 +66,8 @@ logs/
 *.log
 backend/evaluations/*.json
 !backend/evaluations/.gitkeep
+backend/custom_questions/*.json
+!backend/custom_questions/.gitkeep
 
 # ========================================================
 # Editor & OS Files

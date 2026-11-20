@@ -14,8 +14,8 @@ class PhaseEnum(str, Enum):
 
 class QuestionItem(BaseModel):
     id: str = Field(..., description="Unique question identifier")
-    phase: Literal["RESUME_VALIDATION", "CORE_TECHNICAL", "SITUATIONAL"] = Field(
-        ..., description="Interview phase category"
+    phase: str = Field(
+        ..., description="Interview phase category (e.g. SITUATIONAL, BEHAVIOURAL, TECHNICAL, RESUME_VALIDATION)"
     )
     question_text: str = Field(..., description="The main question posed to candidate")
     mandate_criteria: List[str] = Field(

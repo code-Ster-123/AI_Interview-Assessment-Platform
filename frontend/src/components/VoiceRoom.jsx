@@ -28,10 +28,38 @@ export function VoiceRoom({ onDisconnect }) {
 
   const [transcripts, setTranscripts] = useState([]);
   const [micActive, setMicActive] = useState(true);
+  const [isConcluding, setIsConcluding] = useState(false);
 
   // Echo Shield (Speaker Mode): auto-gates mic while agent speaks to prevent acoustic echo
   const [echoShield, setEchoShield] = useState(true);
   const isAgentSpeaking = agentState === "speaking";
+
+  const handleEndCall = () => {
+    if (isConcluding) {
+      // Second click: force immediate skip to evaluation report
+      if (room) room.disconnect();
+      if (onDisconnect) onDisconnect();
+      return;
+    }
+
+    setIsConcluding(true);
+
+    // Send signal to Voice Agent to speak a warm concluding goodbye
+    if (room?.localParticipant) {
+      try {
+        const payload = new TextEncoder().encode(JSON.stringify({ type: "END_INTERVIEW" }));
+        room.localParticipant.publishData(payload, { reliable: true, topic: "interview_control" });
+      } catch (e) {
+        console.warn("Could not publish END_INTERVIEW signal:", e);
+      }
+    }
+
+    // Graceful timeout: auto-disconnect after conclusion speech completes
+    setTimeout(() => {
+      if (room) room.disconnect();
+      if (onDisconnect) onDisconnect();
+    }, 6500);
+  };
 
   // Sync mic active state
   useEffect(() => {
@@ -73,6 +101,11 @@ export function VoiceRoom({ onDisconnect }) {
       try {
         const text = new TextDecoder().decode(payload);
         const data = JSON.parse(text);
+        if (data.type === "CONCLUSION_COMPLETED") {
+          if (room) room.disconnect();
+          if (onDisconnect) onDisconnect();
+          return;
+        }
         if (data.type === "transcription" || data.message) {
           setTranscripts((prev) => [
             ...prev,
@@ -197,20 +230,29 @@ export function VoiceRoom({ onDisconnect }) {
         </button>
       )}
 
+      {/* Graceful Conclusion Status Banner */}
+      {isConcluding && (
+        <div className="concluding-callout-banner">
+          <Sparkles size={16} className="sparkle-icon" />
+          <span>Gemini is delivering concluding remarks... (Click End Call again to skip directly to evaluation)</span>
+        </div>
+      )}
+
       {/* Control Panel */}
       <div className="controls-panel">
         <button
           className={`control-btn ${micActive ? "active" : ""}`}
           onClick={toggleMicrophone}
+          disabled={isConcluding}
           title={micActive ? "Mute Microphone" : "Unmute Microphone"}
         >
           {micActive ? <Mic size={20} /> : <MicOff size={20} />}
         </button>
 
         <button
-          className="control-btn danger"
-          onClick={onDisconnect}
-          title="End Conversation"
+          className={`control-btn danger ${isConcluding ? "concluding-active" : ""}`}
+          onClick={handleEndCall}
+          title={isConcluding ? "Click again to skip immediately to evaluation" : "End Conversation & View Evaluation"}
         >
           <PhoneOff size={20} />
         </button>

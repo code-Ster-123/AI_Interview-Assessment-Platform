@@ -89,7 +89,7 @@ class InterviewFunctionContext(FunctionContext):
                 self.session.update_agent(self.agent)
 
             transition_text = (
-                f"Got it. Let's move on to the next area: {next_q.question_text}"
+                f"Got it. Let's move on to the next question: {next_q.question_text}"
             )
             logger.info(f"Speaking transition to next question: {next_q.id}")
 
@@ -140,24 +140,46 @@ async def entrypoint(ctx: JobContext):
     candidate_id = participant.identity or "candidate-001"
     logger.info(f"Candidate participant connected: {candidate_id}")
 
+    # Inspect participant metadata for session_id
+    session_id = None
+    if getattr(participant, "metadata", None):
+        try:
+            meta = json.loads(participant.metadata)
+            session_id = meta.get("session_id")
+            logger.info(f"Received participant session_id from metadata: {session_id}")
+        except Exception as e:
+            logger.warning(f"Could not parse participant metadata: {e}")
+
     # Model and Voice configurations
     model_name = os.getenv("GEMINI_MODEL", "gemini-3.8-live")
     voice_name = os.getenv("GEMINI_VOICE", "Aoede")
     interview_locale = os.getenv("INTERVIEW_LOCALE", "en-US")
     role_title = os.getenv("ROLE_TITLE", "Senior Machine Learning Engineer")
 
+    # Initialize Redis session store (WAL, Crash recovery, & Custom Questions)
+    session_store = RedisSessionStore()
+
+    # Bridge: Load personalized resume questions if available
+    custom_data = session_store.load_custom_questions(session_id or candidate_id)
+    custom_questions = None
+    if custom_data and custom_data.get("questions"):
+        custom_questions = custom_data["questions"]
+        if custom_data.get("role_title"):
+            role_title = custom_data["role_title"]
+        logger.info(
+            f"🎯 Successfully loaded {len(custom_questions)} personalized resume questions for {candidate_id}! Role: {role_title}"
+        )
+
     logger.info(
         f"Initializing Interviewer with {model_name} | Voice: {voice_name} | Locale: {interview_locale} | Role: {role_title}"
     )
 
-    # Initialize Redis session store (WAL & Crash recovery)
-    session_store = RedisSessionStore()
-
-    # Initialize State Machine Orchestrator
+    # Initialize State Machine Orchestrator with custom questions if available
     orchestrator = InterviewOrchestrator(
         candidate_id=candidate_id,
         role_title=role_title,
         locale=interview_locale,
+        questions=custom_questions,
         session_store=session_store,
     )
 
@@ -276,6 +298,61 @@ async def entrypoint(ctx: JobContext):
         except Exception as e:
             logger.warning(f"Error logging interviewer turn: {e}")
 
+    # Hook Explicit Interview Conclusion Signal from Client
+    is_concluding = False
+
+    async def handle_graceful_conclusion():
+        nonlocal is_concluding
+        if is_concluding:
+            return
+        is_concluding = True
+
+        logger.info(f"Explicit conclusion requested for {candidate_id}. Delivering closing remarks...")
+        try:
+            # 1. Ask Gemini to speak the warm concluding message
+            await session.generate_reply(
+                instructions=(
+                    f"The candidate has ended the interview. Warmly thank them for their time and thoughtful responses today. "
+                    f"Let them know that their evaluation report is now being finalized and wish them a great day. "
+                    f"Keep it concise, friendly, and natural (1 to 2 sentences). Do NOT ask any further questions."
+                )
+            )
+
+            # 2. Wait for audio playback to deliver
+            await asyncio.sleep(4.5)
+
+            # 3. Notify client that conclusion audio is finished
+            try:
+                ack_packet = json.dumps({"type": "CONCLUSION_COMPLETED"}).encode("utf-8")
+                await ctx.room.local_participant.publish_data(
+                    ack_packet,
+                    reliable=True,
+                    topic="interview_control",
+                )
+            except Exception as pe:
+                logger.warning(f"Could not publish conclusion ack: {pe}")
+
+            # 4. Trigger evaluation and disconnect
+            await asyncio.sleep(0.5)
+            await run_evaluation()
+            await ctx.room.disconnect()
+        except Exception as e:
+            logger.error(f"Error during graceful conclusion: {e}")
+            await run_evaluation()
+            await ctx.room.disconnect()
+
+    @ctx.room.on("data_received")
+    def on_data_received(data_packet):
+        try:
+            raw_data = getattr(data_packet, "data", b"")
+            text = raw_data.decode("utf-8")
+            msg = json.loads(text)
+            if msg.get("type") == "END_INTERVIEW":
+                logger.info(f"Received END_INTERVIEW signal from candidate {candidate_id}")
+                asyncio.create_task(handle_graceful_conclusion())
+        except Exception as e:
+            logger.warning(f"Error processing data packet: {e}")
+
     # Hook Disconnect and Session Close for Evaluation Trigger
     @ctx.room.on("disconnected")
     def on_room_disconnected():
@@ -302,7 +379,7 @@ async def entrypoint(ctx: JobContext):
     # Allow WebRTC jitter buffer to stabilize before streaming audio
     await asyncio.sleep(0.6)
 
-    # Greeting: Handle session resume vs fresh start
+    # Greeting: Handle session resume vs fresh start (natural greeting without meta-talk)
     if resumed and active_q:
         logger.info(f"Delivering resume greeting for {candidate_id} on Question {orchestrator.current_idx + 1}")
         await session.generate_reply(
@@ -312,14 +389,24 @@ async def entrypoint(ctx: JobContext):
                 f"'{active_q.question_text}'."
             )
         )
-    else:
-        # Standard initial opening
+    elif active_q:
+        # Natural, direct opening without meta-talk about question counts, scripts, or phases
+        logger.info(f"Delivering natural interview opening for {candidate_id}")
         await session.generate_reply(
             instructions=(
-                f"Warmly welcome the candidate to the {orchestrator.role_title} interview. "
-                f"Introduce yourself briefly as the AI Technical Interviewer, mention that you'll cover three areas "
-                f"(production architecture, core LLM concepts, and system resilience), and then present the first question: "
-                f"'{active_q.question_text if active_q else 'Ready to begin'}'."
+                f"Give a brief, natural greeting to the candidate for the {orchestrator.role_title} interview. "
+                f"Introduce yourself concisely as their AI interviewer and immediately ask the first question: "
+                f"'{active_q.question_text}'. "
+                f"CRITICAL DIRECTIVE: Do NOT state that you have prepared 3 questions, do NOT mention any scripts, phases, or question numbers. "
+                f"Simply greet warmly (e.g. 'Hello, welcome to your technical interview! Let's get started with our first question...') "
+                f"and present the question."
+            )
+        )
+    else:
+        # Fallback opening
+        await session.generate_reply(
+            instructions=(
+                f"Warmly welcome the candidate to the {orchestrator.role_title} interview and ask if they are ready to begin."
             )
         )
 

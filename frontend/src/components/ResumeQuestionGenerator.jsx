@@ -12,8 +12,7 @@ import {
   Layers,
   ChevronRight,
   ShieldCheck,
-  ListOrdered,
-  Eye,
+  Radio,
 } from "lucide-react";
 
 const STAGES = [
@@ -23,7 +22,10 @@ const STAGES = [
   { id: 4, title: "Validating Questions", desc: "Checking evidence grounding, relevance & difficulty" },
 ];
 
-export function ResumeQuestionGenerator({ backendUrl = "http://localhost:8080" }) {
+export function ResumeQuestionGenerator({
+  backendUrl = "http://localhost:8080",
+  onStartInterview,
+}) {
   const [file, setFile] = useState(null);
   const [fileSizeStr, setFileSizeStr] = useState("");
   const [isDragging, setIsDragging] = useState(false);
@@ -147,6 +149,18 @@ export function ResumeQuestionGenerator({ backendUrl = "http://localhost:8080" }
     }
   };
 
+  const handleLaunchInterview = () => {
+    if (onStartInterview && result) {
+      onStartInterview({
+        sessionId: result.session_id,
+        candidateId: result.candidate_id || result.session_id,
+        roleTitle: result.role_title,
+        filename: result.filename,
+        questions: result.questions,
+      });
+    }
+  };
+
   return (
     <div className="resume-assessment-container">
       {/* Header */}
@@ -265,16 +279,16 @@ export function ResumeQuestionGenerator({ backendUrl = "http://localhost:8080" }
       {/* VIEW STATE 3: RESULTS STATE */}
       {result && !isLoading && (
         <div className="results-section">
-          {/* Top Bar with Profile Summary & Reset Action */}
+          {/* Top Bar with Profile Summary & Actions */}
           <div className="results-top-bar">
             <div className="profile-quick-info">
               <span className="meta-pill">
                 <FileText size={14} /> {result.filename} ({result.page_count} page
                 {result.page_count > 1 ? "s" : ""})
               </span>
-              {result.profile?.domains?.length > 0 && (
+              {result.role_title && (
                 <span className="meta-pill meta-domains">
-                  <Briefcase size={14} /> {result.profile.domains.slice(0, 2).join(", ")}
+                  <Briefcase size={14} /> {result.role_title}
                 </span>
               )}
               {result.profile?.skills?.length > 0 && (
@@ -285,9 +299,20 @@ export function ResumeQuestionGenerator({ backendUrl = "http://localhost:8080" }
               )}
             </div>
 
-            <button className="reset-btn" onClick={handleReset}>
-              <RefreshCw size={15} /> Upload Another Resume
-            </button>
+            <div className="results-actions-group">
+              <button
+                className="start-interview-top-btn"
+                onClick={handleLaunchInterview}
+                title="Transfer these 3 questions directly into the live Voice Interviewer"
+              >
+                <Radio size={15} />
+                <span>Start Live Voice Interview</span>
+                <ChevronRight size={15} />
+              </button>
+              <button className="reset-btn" onClick={handleReset}>
+                <RefreshCw size={14} /> Upload Another
+              </button>
+            </div>
           </div>
 
           {/* Exactly 3 Question Cards */}
@@ -372,6 +397,29 @@ export function ResumeQuestionGenerator({ backendUrl = "http://localhost:8080" }
                 )}
               </div>
             ))}
+          </div>
+
+          {/* Bottom Launch Banner */}
+          <div className="launch-interview-banner">
+            <div className="launch-banner-info">
+              <div className="launch-banner-badge">
+                <Sparkles size={14} className="sparkle-icon" /> Live Voice Interview Ready
+              </div>
+              <h3 className="launch-banner-title">
+                Ready to be evaluated on these 3 personalized questions?
+              </h3>
+              <p className="launch-banner-sub">
+                The LiveKit Duplex Voice Agent will ask you these exact questions, probe into your implementation details, and grade your performance against the evaluation rubrics above.
+              </p>
+            </div>
+            <button
+              className="launch-banner-btn"
+              onClick={handleLaunchInterview}
+            >
+              <Radio size={18} />
+              <span>Launch Live Voice Interview</span>
+              <ChevronRight size={18} />
+            </button>
           </div>
         </div>
       )}

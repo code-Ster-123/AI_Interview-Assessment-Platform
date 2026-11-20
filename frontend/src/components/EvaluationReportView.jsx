@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState, useEffect } from "react";
 import {
   Award,
   CheckCircle2,
@@ -11,9 +11,111 @@ import {
   FileText,
   BarChart2,
   Clock,
+  Sparkles,
+  Brain,
+  Sliders,
+  Check,
 } from "lucide-react";
 
-export function EvaluationReportView({ report, onBack, allReports = [], onSelectReport }) {
+const EVAL_STAGES = [
+  { id: 1, title: "Extracting Transcript & Utterances", desc: "Processing speaker turns, timestamps, and candidate answers" },
+  { id: 2, title: "Evaluating Mandate Criteria", desc: "Assessing technical assertions and evidence quotes against rubrics" },
+  { id: 3, title: "Calibrating Score & Depth", desc: "Benchmarking technical depth and communication clarity (1-5 scale)" },
+  { id: 4, title: "Compiling Executive Summary", desc: "Generating final hiring recommendation, critique, and red flags" },
+];
+
+export function EvaluationReportView({
+  report,
+  onBack,
+  allReports = [],
+  onSelectReport,
+  isLoading = false,
+}) {
+  const [activeStage, setActiveStage] = useState(1);
+  const [progressPercent, setProgressPercent] = useState(20);
+
+  // Animate progress percentage and stages while evaluation is generating
+  useEffect(() => {
+    if (!isLoading) {
+      setActiveStage(1);
+      setProgressPercent(20);
+      return;
+    }
+
+    const interval = setInterval(() => {
+      setProgressPercent((prev) => {
+        if (prev < 90) return prev + Math.floor(Math.random() * 8) + 6;
+        return prev;
+      });
+      setActiveStage((prev) => (prev < 4 ? prev + 1 : prev));
+    }, 1800);
+
+    return () => clearInterval(interval);
+  }, [isLoading]);
+
+  if (isLoading) {
+    return (
+      <div className="eval-container">
+        <div className="eval-loading-card">
+          <div className="eval-loading-badge">
+            <Sparkles size={14} className="sparkle-icon" /> AI Evaluation Engine
+          </div>
+
+          <h2 className="eval-loading-title">Generating Candidate Evaluation Report</h2>
+          <p className="eval-loading-sub">
+            Gemini 2.5 Flash is actively reviewing your interview dialogue against the mandate rubrics.
+          </p>
+
+          {/* Animated Progress Bar */}
+          <div className="eval-progress-container">
+            <div className="eval-progress-track">
+              <div
+                className="eval-progress-fill"
+                style={{ width: `${Math.min(progressPercent, 95)}%` }}
+              />
+            </div>
+            <div className="eval-progress-labels">
+              <span>Synthesizing Transcript</span>
+              <span className="eval-percent-text">{Math.min(progressPercent, 95)}%</span>
+            </div>
+          </div>
+
+          {/* 4-Stage Step Progress List */}
+          <div className="eval-stages-list">
+            {EVAL_STAGES.map((stage) => {
+              const isPast = activeStage > stage.id;
+              const isCurrent = activeStage === stage.id;
+              return (
+                <div
+                  key={stage.id}
+                  className={`eval-stage-item ${isPast ? "stage-past" : ""} ${
+                    isCurrent ? "stage-current" : ""
+                  }`}
+                >
+                  <div className="eval-stage-icon-box">
+                    {isPast ? (
+                      <Check size={16} className="eval-check-icon" />
+                    ) : (
+                      <span className="eval-stage-num">{stage.id}</span>
+                    )}
+                  </div>
+                  <div className="eval-stage-text">
+                    <div className="eval-stage-heading">{stage.title}</div>
+                    <div className="eval-stage-desc">{stage.desc}</div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="eval-loading-footer">
+            <span className="footer-dot pulse" /> Your full evaluation dashboard will appear here automatically.
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!report) {
     return (
       <div className="eval-container" style={{ textAlign: "center", padding: "4rem 1rem" }}>
