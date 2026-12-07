@@ -37,32 +37,37 @@ The engineering decisions behind this design, with the evidence for each one, ar
 ## 🏗️ System Architecture
 
 ```mermaid
+
 flowchart TD
-    subgraph Client
+    subgraph Client["Client"]
         Browser["React 18 + Vite (Port 3000)"]
     end
 
-    subgraph Backend Services
+    subgraph Backend["Backend Services"]
         FastAPI["FastAPI Token & API Server (Port 8080)"]
         LiveKitWorker["LiveKit Agent Worker (agent.py)"]
     end
 
-    subgraph Self-hosted Speech (GPU, WSL)
-        MoonshineSTT["Moonshine Medium Streaming STT (in agent process)"]
+    subgraph Speech["Self-hosted Speech (GPU, WSL)"]
+        MoonshineSTT["Moonshine Medium Streaming STT"]
         KittenTTS["KittenTTS 2 mini TTS (Port 8890)"]
     end
 
-    subgraph Google GenAI Models
-        GeminiLLM["Gemini 3.1 Flash-Lite (Interviewer, Resume Questions, Evaluation)"]
+    subgraph GenAI["Google GenAI Models"]
+        GeminiLLM["Gemini 3.1 Flash-Lite"]
     end
 
     Browser <-->|WebRTC Voice| LiveKitWorker
     Browser <-->|REST & SSE| FastAPI
+
     LiveKitWorker -->|Candidate audio| MoonshineSTT
-    LiveKitWorker <-->|Transcript / reply text| GeminiLLM
+    LiveKitWorker <-->|Transcript / Reply text| GeminiLLM
     LiveKitWorker -->|Reply text| KittenTTS
-    FastAPI -->|Resume questions| GeminiLLM
-    LiveKitWorker -->|Evaluation report| GeminiLLM
+
+    FastAPI -->|Resume questions request| GeminiLLM
+    LiveKitWorker -->|Evaluation request| GeminiLLM
+    GeminiLLM -->|Evaluation report| LiveKitWorker
+
 ```
 
 ---
