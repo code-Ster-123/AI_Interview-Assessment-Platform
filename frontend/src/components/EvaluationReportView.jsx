@@ -19,8 +19,8 @@ import {
 
 const EVAL_STAGES = [
   { id: 1, title: "Extracting Transcript & Utterances", desc: "Processing speaker turns, timestamps, and candidate answers" },
-  { id: 2, title: "Evaluating Mandate Criteria", desc: "Assessing technical assertions and evidence quotes against rubrics" },
-  { id: 3, title: "Calibrating Score & Depth", desc: "Benchmarking technical depth and communication clarity (1-5 scale)" },
+  { id: 2, title: "Evaluating Mandate Criteria", desc: "Checking each answer and its evidence against the question criteria" },
+  { id: 3, title: "Calibrating Score & Depth", desc: "Scoring role expertise and communication clarity (1-5 scale)" },
   { id: 4, title: "Compiling Executive Summary", desc: "Generating final hiring recommendation, critique, and red flags" },
 ];
 
@@ -63,7 +63,7 @@ export function EvaluationReportView({
 
           <h2 className="eval-loading-title">Generating Candidate Evaluation Report</h2>
           <p className="eval-loading-sub">
-            Gemini 2.5 Flash is actively reviewing your interview dialogue against the mandate rubrics.
+            Gemini is reviewing your interview dialogue against the mandate rubrics.
           </p>
 
           {/* Animated Progress Bar */}
@@ -119,9 +119,9 @@ export function EvaluationReportView({
   if (!report) {
     return (
       <div className="eval-container" style={{ textAlign: "center", padding: "4rem 1rem" }}>
-        <Award size={48} style={{ color: "#64748b", margin: "0 auto 1rem auto" }} />
-        <h2 style={{ color: "#f8fafc", marginBottom: "0.5rem" }}>No Evaluation Report Active</h2>
-        <p style={{ color: "#94a3b8", marginBottom: "1.5rem" }}>
+        <Award size={48} style={{ color: "var(--graphite)", margin: "0 auto 1rem auto" }} />
+        <h2 style={{ color: "var(--ink)", marginBottom: "0.5rem" }}>No Evaluation Report Active</h2>
+        <p style={{ color: "var(--graphite)", marginBottom: "1.5rem" }}>
           Complete an interview session to generate a fresh evaluation, or select a previous report below:
         </p>
         {allReports && allReports.length > 0 && (
@@ -134,9 +134,9 @@ export function EvaluationReportView({
                 width: "100%",
                 padding: "0.6rem 1rem",
                 borderRadius: "8px",
-                background: "#1e293b",
-                color: "#f1f5f9",
-                border: "1px solid #334155",
+                background: "var(--sheet)",
+                color: "var(--ink)",
+                border: "1px solid var(--rule)",
                 fontSize: "0.85rem",
               }}
             >
@@ -171,9 +171,9 @@ export function EvaluationReportView({
   };
 
   const getScoreColor = (score) => {
-    if (score >= 4) return "#10b981";
-    if (score === 3) return "#f59e0b";
-    return "#ef4444";
+    if (score >= 4) return "#2E7A57";
+    if (score === 3) return "#8F6310";
+    return "#C8322A";
   };
 
   return (
@@ -213,9 +213,9 @@ export function EvaluationReportView({
             <span className="eval-chip"><User size={13} /> {report.candidate_id}</span>
             <span className="eval-chip"><Briefcase size={13} /> {report.role_title}</span>
           </div>
-          <h1 className="eval-title">Technical Assessment Evaluation Report</h1>
+          <h1 className="eval-title">Interview evaluation report</h1>
           <p className="eval-subtitle">
-            Asymmetric multi-turn evaluation synthesized by Gemini 2.5 Flash from LiveKit speech transcripts.
+            Asymmetric multi-turn evaluation synthesized by Gemini from LiveKit speech transcripts.
           </p>
         </div>
         <div>
@@ -242,7 +242,7 @@ export function EvaluationReportView({
         </div>
 
         <div className="eval-kpi-card">
-          <div className="kpi-label"><BarChart2 size={15} /> Technical Depth</div>
+          <div className="kpi-label"><BarChart2 size={15} /> Role expertise</div>
           <div className="kpi-value" style={{ color: getScoreColor(report.technical_depth_score) }}>
             {report.technical_depth_score} <span className="kpi-scale">/ 5</span>
           </div>
@@ -278,7 +278,7 @@ export function EvaluationReportView({
           <div className="kpi-value" style={{ fontSize: "1.45rem", marginTop: "0.25rem" }}>
             {report.recommendation}
           </div>
-          <span style={{ fontSize: "0.75rem", color: "#64748b" }}>Calibrated by engineering rubric</span>
+          <span style={{ fontSize: "0.75rem", color: "var(--graphite)" }}>Scored against each question's criteria</span>
         </div>
       </div>
 
@@ -292,7 +292,7 @@ export function EvaluationReportView({
       {report.red_flags_or_anomalies && report.red_flags_or_anomalies.length > 0 && (
         <div className="eval-alert-card">
           <div className="alert-header">
-            <AlertTriangle size={20} color="#f87171" />
+            <AlertTriangle size={20} color="#C8322A" />
             <h2 className="alert-title">Identified Red Flags & Anomalies ({report.red_flags_or_anomalies.length})</h2>
           </div>
           <ul className="alert-list">
@@ -327,7 +327,7 @@ export function EvaluationReportView({
 
               {/* Mandate Criteria Assessment */}
               <div className="criteria-container">
-                <span className="criteria-header-label">Mandate Technical Criteria:</span>
+                <span className="criteria-header-label">Criteria</span>
                 <div className="criteria-list">
                   {q.criteria_met && q.criteria_met.map((crit, cIdx) => (
                     <div key={cIdx} className={`criterion-row ${crit.met ? "met" : "unmet"}`}>

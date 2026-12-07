@@ -2,7 +2,7 @@ import os
 import json
 import logging
 from typing import Optional, List, Dict, Any
-from schemas import TranscriptTurn, QuestionItem
+from schemas import GENERAL_ROLE, QuestionItem, category_to_phase
 
 logger = logging.getLogger("session-store")
 
@@ -12,24 +12,6 @@ os.makedirs(STORAGE_DIR, exist_ok=True)
 
 class SessionStore:
     """Lightweight, disk-backed session and custom questions store. Zero external dependencies."""
-
-    def __init__(self, *args, **kwargs):
-        self.is_available = True
-
-    def save_turn(self, candidate_id: str, turn: TranscriptTurn, **kwargs):
-        """In-memory transcript turns are maintained directly by the orchestrator."""
-        pass
-
-    def save_state(self, candidate_id: str, current_idx: int, probe_count: int, role_title: str, locale: str, status: str = "IN_PROGRESS", **kwargs):
-        """No external state sync needed; orchestrator maintains linear progress."""
-        pass
-
-    def load_session(self, candidate_id: str) -> Optional[Dict[str, Any]]:
-        """No Redis session needed; fresh sessions run smoothly in-memory."""
-        return None
-
-    def publish_eval_event(self, candidate_id: str, payload: dict):
-        pass
 
     def save_custom_questions(
         self,
@@ -44,10 +26,13 @@ class SessionStore:
             if isinstance(q, QuestionItem):
                 normalized_questions.append(q.model_dump())
             elif isinstance(q, dict):
-                q_id = q.get("id") or f"Q_{len(normalized_questions) + 1}"
-                phase = q.get("phase") or "TECHNICAL"
+                # Accepts both stored QuestionItem dicts and resume-generator InterviewQuestion dicts.
+                q_id = q.get("id") or q.get("question_id") or f"Q_{len(normalized_questions) + 1}"
+                phase = q.get("phase") or category_to_phase(q.get("category", "Role-specific"))
                 text = q.get("question") or q.get("question_text", "")
-                criteria = q.get("mandate_criteria") or q.get("criteria", [])
+                criteria = (
+                    q.get("mandate_criteria") or q.get("evaluation_criteria") or q.get("criteria") or []
+                )
                 max_probes = len(q.get("follow_up_questions") or []) or q.get("max_probes", 2)
                 normalized_questions.append({
                     "id": q_id,
@@ -59,7 +44,7 @@ class SessionStore:
 
         payload = {
             "identifier": identifier,
-            "role_title": role_title or "Senior Machine Learning Engineer",
+            "role_title": role_title or GENERAL_ROLE,
             "questions": normalized_questions,
         }
         file_path = os.path.join(STORAGE_DIR, f"{identifier}.json")
@@ -97,10 +82,6 @@ class SessionStore:
             return None
 
         return {
-            "role_title": data.get("role_title", "Senior Machine Learning Engineer"),
+            "role_title": data.get("role_title", GENERAL_ROLE),
             "questions": question_items,
         }
-
-
-# Backwards compatibility alias
-RedisSessionStore = SessionStore

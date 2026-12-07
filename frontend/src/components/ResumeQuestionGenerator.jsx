@@ -18,7 +18,7 @@ import {
 const STAGES = [
   { id: 1, title: "Extracting Resume", desc: "Parsing document structure & page text via PyMuPDF" },
   { id: 2, title: "Building Candidate Profile", desc: "Synthesizing skills, experience & verified evidence" },
-  { id: 3, title: "Generating Interview Questions", desc: "Crafting Situational, Behavioural & Technical prompts" },
+  { id: 3, title: "Generating Interview Questions", desc: "Writing situational, behavioural and role-specific questions" },
   { id: 4, title: "Validating Questions", desc: "Checking evidence grounding, relevance & difficulty" },
 ];
 
@@ -34,6 +34,8 @@ export function ResumeQuestionGenerator({
   const [activeStage, setActiveStage] = useState(1);
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
+  // Optional: the role being hired for. Left empty, it is inferred from the resume.
+  const [roleTitle, setRoleTitle] = useState("");
   const fileInputRef = useRef(null);
 
   // Animate stages during loading
@@ -103,6 +105,7 @@ export function ResumeQuestionGenerator({
 
     const formData = new FormData();
     formData.append("file", file);
+    if (roleTitle.trim()) formData.append("role_title", roleTitle.trim());
 
     try {
       const trimmedBackend = backendUrl.replace(/\/+$/, "");
@@ -154,7 +157,8 @@ export function ResumeQuestionGenerator({
         return "badge-situational";
       case "Behavioural":
         return "badge-behavioural";
-      case "Technical":
+      case "Role-specific":
+      case "Technical": // reports generated before the role-agnostic change
         return "badge-technical";
       default:
         return "badge-default";
@@ -180,23 +184,23 @@ export function ResumeQuestionGenerator({
         <div className="header-badge">
           <Sparkles size={14} className="sparkle-icon" /> Powered by Gemini 3.1 Flash-Lite
         </div>
-        <h1 className="assessment-title">Personalized Interview Assessment</h1>
+        <h1 className="assessment-title">Personalised interview questions</h1>
         <p className="assessment-subtitle">
-          Upload a candidate resume (PDF) to extract a structured profile and generate exactly
-          three grounded, role-calibrated interview questions.
+          Upload a candidate's resume (PDF) for any role. You get three questions grounded in
+          their experience: situational, behavioural and role-specific.
         </p>
 
         {/* Backend API Target Bar */}
-        <div style={{ marginTop: "12px", display: "inline-flex", alignItems: "center", gap: "8px", background: "rgba(15, 23, 42, 0.8)", border: "1px solid rgba(148, 163, 184, 0.2)", borderRadius: "9999px", padding: "4px 14px", fontSize: "0.8rem", color: "#94a3b8" }}>
-          <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: (backendUrl.includes("localhost") && typeof window !== "undefined" && window.location.hostname !== "localhost") || (typeof window !== "undefined" && backendUrl.replace(/\/+$/, "") === window.location.origin) ? "#f59e0b" : "#10b981" }} />
-          <span>Backend: <strong style={{ color: "#38bdf8", fontFamily: "monospace" }}>{backendUrl}</strong></span>
+        <div style={{ marginTop: "12px", display: "inline-flex", alignItems: "center", gap: "8px", background: "var(--sheet)", border: "1px solid var(--rule)", borderRadius: "9999px", padding: "4px 14px", fontSize: "0.8rem", color: "var(--graphite)" }}>
+          <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: (backendUrl.includes("localhost") && typeof window !== "undefined" && window.location.hostname !== "localhost") || (typeof window !== "undefined" && backendUrl.replace(/\/+$/, "") === window.location.origin) ? "#8F6310" : "#2E7A57" }} />
+          <span>Backend: <strong style={{ color: "var(--accent)", fontFamily: "var(--font-ui)" }}>{backendUrl}</strong></span>
           {onUpdateBackendUrl && (
             <button
               onClick={() => {
                 const entered = window.prompt("Enter your deployed Railway Python Backend URL (e.g. https://backend-production-xxxx.up.railway.app):", backendUrl);
                 if (entered !== null) onUpdateBackendUrl(entered);
               }}
-              style={{ background: "none", border: "none", color: "#a78bfa", textDecoration: "underline", cursor: "pointer", marginLeft: "4px", fontSize: "0.8rem" }}
+              style={{ background: "none", border: "none", color: "var(--accent)", textDecoration: "underline", cursor: "pointer", marginLeft: "4px", fontSize: "0.8rem" }}
               title="Click to change target backend URL"
             >
               Change
@@ -206,12 +210,12 @@ export function ResumeQuestionGenerator({
 
         {/* Warning if misconfigured */}
         {typeof window !== "undefined" && window.location.hostname !== "localhost" && backendUrl.includes("localhost") && (
-          <div style={{ marginTop: "10px", fontSize: "0.8rem", color: "#f59e0b", background: "rgba(245, 158, 11, 0.1)", border: "1px solid rgba(245, 158, 11, 0.3)", borderRadius: "8px", padding: "6px 12px", display: "inline-block" }}>
+          <div style={{ marginTop: "10px", fontSize: "0.8rem", color: "var(--caution)", background: "var(--caution-wash)", border: "1px solid var(--caution)", borderRadius: "8px", padding: "6px 12px", display: "inline-block" }}>
             ⚠️ Backend is currently pointing to <code>http://localhost:8080</code>. Click <strong>Change</strong> above to paste your Railway backend URL!
           </div>
         )}
         {typeof window !== "undefined" && backendUrl.replace(/\/+$/, "") === window.location.origin && (
-          <div style={{ marginTop: "10px", fontSize: "0.8rem", color: "#ef4444", background: "rgba(239, 68, 68, 0.1)", border: "1px solid rgba(239, 68, 68, 0.3)", borderRadius: "8px", padding: "6px 12px", display: "inline-block" }}>
+          <div style={{ marginTop: "10px", fontSize: "0.8rem", color: "var(--live)", background: "var(--live-wash)", border: "1px solid var(--live)", borderRadius: "8px", padding: "6px 12px", display: "inline-block" }}>
             ⚠️ Backend URL is pointing to the <strong>frontend itself</strong>! Please click <strong>Change</strong> above and paste your separate Python backend URL.
           </div>
         )}
@@ -230,6 +234,17 @@ export function ResumeQuestionGenerator({
       {/* VIEW STATE 1: INITIAL UPLOAD STATE */}
       {!result && !isLoading && (
         <div className="upload-section">
+          <div className="input-group" style={{ width: "100%" }}>
+            <label className="input-label" htmlFor="gen-role-title">Role you're hiring for (optional)</label>
+            <input
+              id="gen-role-title"
+              type="text"
+              className="input-field"
+              value={roleTitle}
+              onChange={(e) => setRoleTitle(e.target.value)}
+              placeholder="Leave empty to infer it from the resume"
+            />
+          </div>
           <div
             className={`dropzone-card ${isDragging ? "dropzone-dragging" : ""} ${
               file ? "dropzone-has-file" : ""

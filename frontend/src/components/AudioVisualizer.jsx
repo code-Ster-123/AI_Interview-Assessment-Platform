@@ -22,7 +22,7 @@ export function AudioVisualizer({ audioTrack, state }) {
               style={{
                 width: "4px",
                 height: `${8 + Math.sin(i) * 6}px`,
-                backgroundColor: "rgba(255, 255, 255, 0.15)",
+                backgroundColor: "var(--rule-strong)",
                 borderRadius: "3px",
               }}
             />

@@ -1,6 +1,8 @@
-# LiveKit AI Technical Interview Suite
+# LiveKit AI Interview Suite
 
-A state-orchestrated technical interviewing platform combining **LiveKit full-duplex speech-to-speech**, **Google Gemini 3.8 Live**, **Gemini 3.1 Flash-Lite**, **Gemini 2.5 Flash**, **Celery + Redis**, and **React**.
+A role-agnostic interviewing platform (engineering, healthcare, sales, design, operations, or any other role) combining a **LiveKit voice pipeline** with **self-hosted GPU speech models** (**Moonshine Medium Streaming** for STT, in-process on CPU; **KittenTTS 2** for TTS on GPU), **Google Gemini 3.1 Flash-Lite** as the only cloud model (LLM), and **React**.
+
+The engineering decisions behind this design, with the evidence for each one, are in the [decision log](docs/DECISION_LOG.md).
 
 ---
 
@@ -10,23 +12,25 @@ A state-orchestrated technical interviewing platform combining **LiveKit full-du
    - Upload any candidate resume (PDF).
    - Extracts page-by-page text via **PyMuPDF (`fitz`)** with scanned/image PDF detection.
    - Synthesizes a structured `CandidateProfile` with verified evidence and page citations.
-   - Generates exactly three targeted questions (**Situational**, **Behavioural**, and **Technical**) using **Gemini 3.1 Flash-Lite**.
+   - Generates exactly three targeted questions (**Situational**, **Behavioural**, and **Role-specific**) using **Gemini 3.1 Flash-Lite**.
+   - Enter the role you're hiring for, or leave it empty and the role is inferred from the resume.
    - Automated programmatic question validation with targeted single-question repair.
 
-2. **Full-Duplex Live Voice Technical Interviewer:**
-   - Real-time speech-to-speech streaming with **Gemini 3.8 Live** over WebRTC.
-   - 3-Phase State Machine (`Resume Validation` ➔ `Core Technical` ➔ `Situational Bottleneck`).
+2. **Live Voice Interviewer (any role):**
+   - WebRTC voice pipeline: Silero VAD ➔ **Moonshine streaming STT** (in-process, live captions) ➔ **Gemini 3.1 Flash-Lite** (LLM) ➔ **KittenTTS** (local GPU).
+   - Speech never leaves your machine; only transcript text is sent to Gemini.
+   - 3-question flow (`Situational` ➔ `Behavioural` ➔ `Role-specific`), from the resume or from a general bank tailored to the role entered when joining.
+   - Role resolution: resume session ➔ role entered in the UI ➔ `ROLE_TITLE` ➔ general interview.
    - Adaptive mandate probing counter (`max_probes=2`), natural interruption handling, and adversarial jailbreak deflection.
    - **Echo Shield (Speaker Mode):** Client-side DSP auto-gating and push-to-interrupt spacebar mode for laptop speakers.
 
 3. **Executive Hiring Evaluation Dashboard:**
-   - Post-interview structured evaluation report generated via **Gemini 2.5 Flash**.
-   - Scoring calibration (1–5), recommendation badges (`STRONG HIRE` to `NO HIRE`), technical depth/communication KPIs, verbatim candidate quote evidence, and PDF export.
+   - Post-interview structured evaluation report generated via **Gemini 3.1 Flash-Lite**, run in-process when the interview ends.
+   - Scoring calibration (1–5), recommendation badges (`STRONG HIRE` to `NO HIRE`), role expertise/communication KPIs, verbatim candidate quote evidence, and PDF export.
 
-4. **Production Fault Tolerance & Resilience:**
-   - **Redis Session Store & Write-Ahead Log (WAL):** Preserves turns and state machine coordinates; seamless session resumption upon disconnect.
-   - **Decoupled Celery Worker:** Offloads heavy LLM evaluations from WebRTC workers with exponential retry backoff.
-   - **Graceful Fallbacks:** Runs smoothly in-memory if Redis or Celery are not running.
+4. **Simple to run:**
+   - No queue or database: interview state lives in memory, personalised question banks and reports are saved to disk.
+   - Gemini calls retry once on failure.
 
 ---
 
@@ -41,26 +45,24 @@ flowchart TD
     subgraph Backend Services
         FastAPI["FastAPI Token & API Server (Port 8080)"]
         LiveKitWorker["LiveKit Agent Worker (agent.py)"]
-        CeleryWorker["Celery Worker (tasks.py)"]
     end
 
-    subgraph In-Memory / Broker
-        RedisStore[("Redis: State WAL & Celery Queue")]
+    subgraph Self-hosted Speech (GPU, WSL)
+        MoonshineSTT["Moonshine Medium Streaming STT (in agent process)"]
+        KittenTTS["KittenTTS 2 mini TTS (Port 8890)"]
     end
 
     subgraph Google GenAI Models
-        GeminiLive["Gemini 3.8 Live (Duplex Voice)"]
-        GeminiFlashLite["Gemini 3.1 Flash-Lite (Resume Assessment)"]
-        GeminiFlash["Gemini 2.5 Flash (Hiring Evaluation)"]
+        GeminiLLM["Gemini 3.1 Flash-Lite (Interviewer, Resume Questions, Evaluation)"]
     end
 
     Browser <-->|WebRTC Voice| LiveKitWorker
     Browser <-->|REST & SSE| FastAPI
-    LiveKitWorker <-->|Duplex Audio Stream| GeminiLive
-    FastAPI -->|Extract & Generate| GeminiFlashLite
-    LiveKitWorker -->|State WAL & Enqueue Eval| RedisStore
-    RedisStore --> CeleryWorker
-    CeleryWorker -->|Structured Assessment| GeminiFlash
+    LiveKitWorker -->|Candidate audio| MoonshineSTT
+    LiveKitWorker <-->|Transcript / reply text| GeminiLLM
+    LiveKitWorker -->|Reply text| KittenTTS
+    FastAPI -->|Resume questions| GeminiLLM
+    LiveKitWorker -->|Evaluation report| GeminiLLM
 ```
 
 ---
@@ -73,18 +75,15 @@ livekit-voice-agent/
 │   ├── .env.example             <-- Environment configuration template
 │   ├── requirements.txt         <-- Python backend dependencies
 │   ├── server.py                <-- FastAPI API & Token server (port 8080)
-│   ├── agent.py                 <-- LiveKit Gemini 3.8 Live agent worker
+│   ├── agent.py                 <-- LiveKit STT/LLM/TTS pipeline agent worker
 │   ├── orchestrator.py          <-- State machine, question bank & session persistence
 │   ├── prompts.py               <-- System directives, probing limits & jailbreak deflection
 │   ├── pdf_service.py           <-- PyMuPDF page-by-page extractor & scanned PDF detector
 │   ├── resume_schemas.py        <-- Pydantic models (CandidateProfile, InterviewQuestion)
 │   ├── resume_service.py        <-- Consolidated resume parsing & single-question repair
 │   ├── validation_service.py    <-- Programmatic question grounding & distinctness checks
-│   ├── evaluator.py             <-- Gemini 2.5 Flash structured evaluation engine
-│   ├── session_store.py         <-- Redis session store & Write-Ahead Log (WAL)
-│   ├── tasks.py                 <-- Celery background evaluation task with backoff
-│   ├── start-celery.sh          <-- Celery launcher (WSL/Linux)
-│   └── start-celery.bat         <-- Celery launcher with solo pool (Windows)
+│   ├── evaluator.py             <-- Gemini structured evaluation engine
+│   └── session_store.py         <-- Disk store for personalised question banks
 ├── frontend/
 │   ├── package.json             <-- React, LiveKit, Lucide-React
 │   ├── vite.config.js           <-- Vite dev configuration
@@ -96,6 +95,10 @@ livekit-voice-agent/
 │           ├── VoiceRoom.jsx               <-- Voice room with Echo Shield & orb
 │           ├── EvaluationReportView.jsx    <-- Executive report dashboard & PDF export
 │           └── AudioVisualizer.jsx         <-- Real-time audio waveform visualizer
+├── speech/
+│   ├── setup.sh                 <-- One-time install of both speech servers (WSL/Linux)
+│   ├── start-tts.sh             <-- KittenTTS server
+│   └── kitten/server.py         <-- OpenAI-compatible wrapper for KittenTTS 2 nano/mini
 ├── start-all.bat                <-- Master launch script
 ├── start-token-server.bat       <-- Launches FastAPI server
 ├── start-agent.bat              <-- Launches LiveKit worker
@@ -118,22 +121,33 @@ LIVEKIT_API_SECRET=your_livekit_api_secret
 
 # Google Gemini Settings (from https://aistudio.google.com)
 GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-3.8-live
-GEMINI_VOICE=Aoede
+LLM_MODEL=gemini-3.1-flash-lite
+
+# Self-hosted speech servers
+MOONSHINE_MODEL=medium   # tiny | small | medium
+TTS_BASE_URL=http://localhost:8890/v1
+TTS_MODEL=kitten-tts-2-mini
+TTS_VOICE=default
 
 # Interviewer Configuration
 INTERVIEW_LOCALE=en-US
-ROLE_TITLE=Senior Machine Learning Engineer
+ROLE_TITLE=            # optional fallback; leave empty for a general interview
 RESUME_MODEL=gemini-3.1-flash-lite
-RESUME_FALLBACK_MODEL=gemini-2.5-flash
-
-# Optional: Redis & Celery Fault Tolerance
-REDIS_URL=redis://localhost:6379/0
-CELERY_BROKER_URL=redis://localhost:6379/0
-CELERY_RESULT_BACKEND=redis://localhost:6379/1
+EVALUATION_MODEL=gemini-3.1-flash-lite
 ```
 
-### 2. Backend Setup
+### 2. Self-hosted Speech Servers (GPU)
+Run inside WSL/Linux with an NVIDIA GPU (tested target: RTX 3050 6 GB).
+
+```bash
+bash speech/setup.sh      # one-time: creates the KittenTTS venv
+bash speech/start-tts.sh  # KittenTTS on :8890
+```
+Check TTS with `curl localhost:8890/health`, or `GET /api/debug/speech-health` on the token server.
+KittenTTS voices are listed at `http://localhost:8890/v1/voices`; set one with `TTS_VOICE`.
+To save VRAM use `KITTEN_MODEL=KittenML/kitten-tts-2-nano`, or run TTS on CPU with `KITTEN_BACKEND=onnx`.
+
+### 3. Backend Setup
 ```bash
 cd backend
 python -m venv venv
@@ -147,13 +161,13 @@ pip install -r requirements.txt
 python server.py
 ```
 
-### 3. Agent Worker
+### 4. Agent Worker
 ```bash
 cd backend
 python agent.py dev
 ```
 
-### 4. Frontend Setup
+### 5. Frontend Setup
 ```bash
 cd frontend
 npm install

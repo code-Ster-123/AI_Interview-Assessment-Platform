@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import List, Literal, Dict, Any, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 class LocaleEnum(str, Enum):
@@ -8,18 +8,36 @@ class LocaleEnum(str, Enum):
     EN_US = "en-US"
 
 class PhaseEnum(str, Enum):
-    RESUME_VALIDATION = "RESUME_VALIDATION"
-    CORE_TECHNICAL = "CORE_TECHNICAL"
     SITUATIONAL = "SITUATIONAL"
+    BEHAVIOURAL = "BEHAVIOURAL"
+    ROLE_SPECIFIC = "ROLE_SPECIFIC"
+
+
+# Used when neither the recruiter, the resume, nor ROLE_TITLE names a role.
+GENERAL_ROLE = "General"
+
+# Question categories produced by the resume generator. "Technical" is the
+# pre-role-agnostic name for "Role-specific" and is still accepted on load.
+QUESTION_CATEGORIES = ("Situational", "Behavioural", "Role-specific")
+CATEGORY_ALIASES = {"technical": "Role-specific"}
+
+
+def normalize_category(category: str) -> str:
+    c = (category or "").strip()
+    return CATEGORY_ALIASES.get(c.lower(), c)
+
+
+def category_to_phase(category: str) -> str:
+    return normalize_category(category).upper().replace("-", "_")
 
 class QuestionItem(BaseModel):
     id: str = Field(..., description="Unique question identifier")
     phase: str = Field(
-        ..., description="Interview phase category (e.g. SITUATIONAL, BEHAVIOURAL, TECHNICAL, RESUME_VALIDATION)"
+        ..., description="Interview phase category: SITUATIONAL, BEHAVIOURAL, or ROLE_SPECIFIC"
     )
     question_text: str = Field(..., description="The main question posed to candidate")
     mandate_criteria: List[str] = Field(
-        ..., description="Key technical assertions candidate must address"
+        ..., description="Key points a strong answer must address"
     )
     max_probes: int = Field(
         default=2, description="Maximum number of follow-up probes allowed"
@@ -62,7 +80,7 @@ class FinalInterviewReport(BaseModel):
         ..., description="Final hiring recommendation"
     )
     technical_depth_score: int = Field(
-        ..., ge=1, le=5, description="Assessment of technical depth from 1 to 5"
+        ..., ge=1, le=5, description="Depth of role-specific knowledge and skill from 1 to 5"
     )
     communication_score: int = Field(
         ..., ge=1, le=5, description="Assessment of clarity and conciseness from 1 to 5"

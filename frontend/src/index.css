@@ -1,12 +1,39 @@
 @import "@livekit/components-styles";
 
+/* Interview-room paper: a calm, document-like workspace.
+   Red is a signal, not decoration: it only marks recording, speaking and failures.
+   Green only marks hire signals in the report. */
 :root {
-  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  --paper: #F6F5F0;        /* page */
+  --sheet: #FFFFFF;        /* raised documents: question sheets, report pages */
+  --tint: rgba(27, 36, 51, 0.04);
+  --ink: #1B2433;          /* text, primary actions */
+  --on-ink: #FFFFFF;
+  --graphite: #5D6675;     /* secondary text */
+  --rule: #D9D6CC;         /* hairlines */
+  --rule-strong: #B8B3A6;
+  --accent: #2B4C7E;       /* links, active tab, selected states */
+  --accent-wash: rgba(43, 76, 126, 0.08);
+  --accent-line: rgba(43, 76, 126, 0.35);
+  --live: #C8322A;         /* recording / speaking / errors */
+  --live-wash: rgba(200, 50, 42, 0.08);
+  --hire: #2E7A57;         /* positive hiring signals */
+  --hire-wash: rgba(46, 122, 87, 0.10);
+  --caution: #8F6310;      /* lean hire, warnings */
+  --caution-wash: rgba(143, 99, 16, 0.10);
+
+  --font-ui: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-read: "Source Serif 4", Georgia, "Times New Roman", serif;
+
+  --r-sheet: 6px;          /* documents */
+  --r-ctl: 4px;            /* buttons, inputs, chips */
+
+  font-family: var(--font-ui);
   line-height: 1.5;
   font-weight: 400;
-  color-scheme: dark;
-  color: #f1f5f9;
-  background-color: #090d16;
+  color-scheme: light;
+  color: var(--ink);
+  background-color: var(--paper);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -25,8 +52,8 @@ body {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  background: radial-gradient(circle at 50% 20%, #171d33 0%, #080c14 70%);
-  color: #f8fafc;
+  background: var(--paper);
+  color: var(--ink);
 }
 
 #root {
@@ -34,4 +61,25 @@ body {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: rgba(43, 76, 126, 0.18);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+button, input, select, textarea {
+  font: inherit;
 }

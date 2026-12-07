@@ -1,15 +1,6 @@
 @echo off
-title LiveKit Gemini Voice Agent
-cd /d "%~dp0backend"
-
-if not exist ".venv" (
-    echo Creating Python virtual environment...
-    python -m venv .venv
-)
-
-echo Activating virtual environment...
-call .venv\Scripts\activate.bat
-
-echo Starting LiveKit Agent Worker in Dev Mode...
-python agent.py dev
+title LiveKit Voice Agent
+rem Runs the agent inside WSL using backend/venv (the Linux venv with all dependencies).
+echo Starting LiveKit Agent Worker (dev mode) in WSL...
+wsl --cd "%~dp0backend" venv/bin/python agent.py dev
 pause

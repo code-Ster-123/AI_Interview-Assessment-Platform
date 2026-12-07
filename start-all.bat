@@ -1,11 +1,14 @@
 @echo off
 title LiveKit Voice Agent Launcher
 echo ========================================================
-echo   Starting LiveKit Gemini Voice Agentic Application
+echo   Starting LiveKit Voice Interview Application
 echo ========================================================
 echo.
 
 cd /d "%~dp0"
+
+echo Launching self-hosted TTS server in WSL (Kitten TTS; STT runs inside the agent)...
+start "Kitten TTS" wsl --cd "%~dp0speech" bash start-tts.sh
 
 echo Launching Token Server...
 start "Token Server" cmd /c "start-token-server.bat"

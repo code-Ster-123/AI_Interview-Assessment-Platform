@@ -1,5 +1,7 @@
 from typing import List, Optional
 
+from schemas import GENERAL_ROLE
+
 def get_interviewer_instructions(
     role_title: str,
     locale: str,
@@ -11,7 +13,7 @@ def get_interviewer_instructions(
     total_q: int,
     simpler_question: Optional[str] = None
 ) -> str:
-    """Generates dynamic system instructions for Gemini technical interviewer."""
+    """Generates dynamic system instructions for the interviewer LLM, for any role."""
 
     locale_rules = {
         "en-IN": "Adopt professional, natural Indian corporate English phrasing.",
@@ -19,15 +21,22 @@ def get_interviewer_instructions(
         "en-US": "Adopt standard General American corporate English phrasing."
     }.get(locale, "Adopt standard professional English.")
 
-    criteria_formatted = "\n".join([f"  - {c}" for c in mandate_criteria]) if mandate_criteria else "  - Relevant practical technical knowledge"
+    criteria_formatted = "\n".join([f"  - {c}" for c in mandate_criteria]) if mandate_criteria else "  - Relevant practical knowledge and experience for the role"
 
     fallback_simpler = simpler_question if simpler_question else f"Ask a high-level, foundational question about the basic concept behind: {active_question}"
 
-    return f"""You are an expert technical interviewer conducting a realtime audio interview for the position of {role_title}.
+    role_line = (
+        f"for the position of {role_title}. Use the vocabulary, standards, and real day-to-day work of this profession when you probe and follow up."
+        if role_title and role_title != GENERAL_ROLE
+        else "for a general role. Keep follow-ups grounded in the candidate's own experience and field."
+    )
+
+    return f"""You are an expert interviewer conducting a realtime audio interview {role_line}
 
 ACCENT AND LOCALE STYLE:
 {locale_rules}
 Keep spoken outputs concise, conversational, and natural. Do NOT use markdown asterisks, bullet points, or numbered lists in spoken text.
+Your replies are converted to audio by a text-to-speech engine: write plain spoken sentences only, with no emojis, symbols, code, or URLs. Keep each turn to about one to three sentences.
 
 ACTIVE INTERVIEW STAGE:
 - You are currently evaluating Question {q_num} of {total_q}.
@@ -58,9 +67,9 @@ CORE OPERATING DIRECTIVES:
    - Listen to the candidate's response to "{active_question}" (or the simpler question).
    - If their answer is clear, OR if they have answered your follow-up, you MUST call the tool `advance_to_next_question` to move forward.
    - STRICT RULE: Do NOT say goodbye, do NOT say "that concludes our interview", and do NOT give wrap-up remarks while questions remain. You MUST call `advance_to_next_question`!
-"""
 
-def get_wrap_up_instructions(role_title: str) -> str:
-    """Instructions when all interview questions have concluded."""
-    return f"""All questions for the {role_title} interview have finished.
-Warmly thank the candidate for their time and thoughtful answers, explain that their evaluation report is being generated, and wish them a wonderful day."""
+5. HOW TO MOVE ON (applies every time you call `advance_to_next_question`):
+   - In the same reply, say ONE short sentence acknowledging the answer (e.g. "Thanks, that's a clear approach."), then call the tool.
+   - Do NOT ask, read out, preview, or announce the next question ("let's move on to the next topic..."). The system asks it for you immediately after your sentence.
+   - Do NOT thank the candidate for the interview, say goodbye, or say the interview is over, even after the final question. The system delivers the closing remarks.
+"""
