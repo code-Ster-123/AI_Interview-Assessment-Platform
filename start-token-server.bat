@@ -1,15 +1,6 @@
 @echo off
 title LiveKit Token Server
-cd /d "%~dp0backend"
-
-if not exist ".venv" (
-    echo Creating Python virtual environment...
-    python -m venv .venv
-)
-
-echo Activating virtual environment...
-call .venv\Scripts\activate.bat
-
+rem Runs the FastAPI token/API server inside WSL using backend/venv.
 echo Starting FastAPI Token Server on http://localhost:8080 ...
-python server.py
+wsl --cd "%~dp0backend" venv/bin/python server.py
 pause

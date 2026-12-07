@@ -1,5 +1,4 @@
 import os
-import sys
 import json
 import uuid
 import asyncio
@@ -7,10 +6,10 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
 from livekit import api
 
-from session_store import RedisSessionStore
+from session_store import SessionStore
+from schemas import GENERAL_ROLE
 from pdf_service import extract_pdf_pages, PDFExtractionError
 from resume_service import generate_consolidated_assessment
 
@@ -45,57 +44,26 @@ def health_check():
     }
 
 
-@app.get("/api/debug/test-gemini-live")
-async def debug_test_gemini_live():
-    from google import genai
-    import livekit.plugins.google as lk_google
+@app.get("/api/debug/speech-health")
+async def debug_speech_health():
+    """Check that the self-hosted TTS server (KittenTTS) is reachable. STT (Moonshine) runs inside the agent."""
+    import httpx
 
-    raw_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    sanitized_key = raw_key.strip().strip('"').strip("'") if raw_key else None
-    model_name = (os.getenv("GEMINI_MODEL") or "gemini-3.8-live").strip().strip('"').strip("'")
+    def root(env_name: str, default: str) -> str:
+        url = (os.getenv(env_name) or default).strip().strip('"').strip("'").rstrip("/")
+        return url[: -len("/v1")] if url.endswith("/v1") else url
 
-    key_preview = f"{sanitized_key[:6]}...{sanitized_key[-4:]}" if sanitized_key and len(sanitized_key) > 10 else "MISSING"
-
-    results = {
-        "model_configured": model_name,
-        "key_preview": key_preview,
-        "python_version": sys.version,
-        "tests": {},
+    targets = {
+        "tts": root("TTS_BASE_URL", "http://localhost:8890/v1"),
     }
-
-    # Test 1: Direct google-genai Client Live connect with explicit v1beta
-    try:
-        from google.genai import types
-        client = genai.Client(
-            api_key=sanitized_key,
-            http_options=types.HttpOptions(api_version="v1beta"),
-        )
-        results["client_base_ws"] = str(client._api_client._websocket_base_url())
-        results["client_api_version"] = str(client._api_client._http_options.api_version)
-        results["client_vertexai"] = bool(client._api_client.vertexai)
-
-        async with client.aio.live.connect(model=model_name) as session:
-            results["tests"]["direct_genai_live_v1beta"] = "SUCCESS"
-    except Exception as e:
-        results["tests"]["direct_genai_live_v1beta"] = f"FAILED: {type(e).__name__}: {str(e)}"
-
-    # Test 2: livekit RealtimeModel with api_version="v1beta"
-    try:
-        from google.genai import types
-        rt_model = lk_google.realtime.RealtimeModel(
-            model=model_name,
-            api_key=sanitized_key,
-            http_options=types.HttpOptions(api_version="v1beta"),
-        )
-        # Check if session connects
-        session_obj = lk_google.realtime.realtime_api.RealtimeSession(rt_model)
-        cfg = session_obj._build_connect_config()
-        async with session_obj._client.aio.live.connect(model=session_obj._opts.model, config=cfg) as ws_session:
-            results["tests"]["livekit_realtime_model_v1beta"] = "SUCCESS"
-        await session_obj._close_active_session()
-    except Exception as e:
-        results["tests"]["livekit_realtime_model_v1beta"] = f"FAILED: {type(e).__name__}: {str(e)}"
-
+    results = {}
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for name, base in targets.items():
+            try:
+                resp = await client.get(f"{base}/health")
+                results[name] = {"url": base, "status": resp.status_code, "detail": resp.json()}
+            except Exception as e:
+                results[name] = {"url": base, "status": "unreachable", "detail": f"{type(e).__name__}: {e}"}
     return results
 
 
@@ -103,12 +71,14 @@ async def debug_test_gemini_live():
 async def generate_resume_questions(
     file: UploadFile = File(...),
     candidate_id: Optional[str] = Form(None),
+    role_title: Optional[str] = Form(None),
 ):
     """
     Upload candidate resume (PDF) and generate exactly 3 personalized, validated interview questions:
     1. Situational
     2. Behavioural
-    3. Technical
+    3. Role-specific
+    Works for any role: pass role_title, or leave it empty to infer the role from the resume.
     Uses Gemini 3.1 Flash-Lite with structured output.
     Persists questions to session storage for the Voice Agent.
     """
@@ -140,18 +110,17 @@ async def generate_resume_questions(
 
     # Stage 2-5: Generate Candidate Profile, 3 Questions, and Validate
     try:
-        result = await asyncio.to_thread(generate_consolidated_assessment, pages_data)
+        requested_role = (role_title or "").strip()
+        result = await asyncio.to_thread(generate_consolidated_assessment, pages_data, requested_role)
         
         # Generate a unique session identifier
         session_id = f"session_{uuid.uuid4().hex[:8]}"
 
-        # Infer role title from candidate profile
         profile = result.get("profile", {})
-        domains = profile.get("domains", [])
-        role_title = domains[0] if domains else "Technical Candidate"
+        role_title = requested_role or result.get("target_role") or GENERAL_ROLE
 
         # Bridge: Store personalized questions for the Voice Agent to load
-        store = RedisSessionStore()
+        store = SessionStore()
         store.save_custom_questions(session_id, result["questions"], role_title=role_title)
         if candidate_id:
             store.save_custom_questions(candidate_id, result["questions"], role_title=role_title)
@@ -173,13 +142,13 @@ async def generate_resume_questions(
 @app.get("/api/session/{session_id}/questions")
 def get_session_questions(session_id: str):
     """Retrieves custom interview questions associated with a session or candidate ID."""
-    store = RedisSessionStore()
+    store = SessionStore()
     custom_data = store.load_custom_questions(session_id)
     if not custom_data:
         raise HTTPException(status_code=404, detail=f"No custom questions found for session: {session_id}")
     return {
         "session_id": session_id,
-        "role_title": custom_data.get("role_title", "Senior Machine Learning Engineer"),
+        "role_title": custom_data.get("role_title", GENERAL_ROLE),
         "questions": [q.model_dump() for q in custom_data.get("questions", [])],
     }
 
@@ -190,6 +159,7 @@ def create_token(
     identity: str = Query(..., description="Unique participant identity"),
     name: str = Query(None, description="Optional participant display name"),
     session_id: str = Query(None, description="Optional session ID linked to resume questions"),
+    role_title: str = Query(None, description="Optional role being interviewed for (used without a resume)"),
 ):
     if not LIVEKIT_API_KEY or not LIVEKIT_API_SECRET or not LIVEKIT_URL:
         raise HTTPException(
@@ -198,7 +168,7 @@ def create_token(
         )
 
     # Check if custom questions exist for session_id or identity
-    store = RedisSessionStore()
+    store = SessionStore()
     has_custom = False
     target_id = session_id or identity
     custom_data = store.load_custom_questions(target_id)
@@ -212,6 +182,7 @@ def create_token(
     metadata_payload = json.dumps({
         "session_id": session_id or identity,
         "has_custom_questions": has_custom,
+        "role_title": (role_title or "").strip(),
     })
 
     token = (
@@ -244,7 +215,7 @@ def create_token(
 def get_evaluation_status(candidate_id: str, since: Optional[float] = None):
     """
     Checks the real-time processing status of a candidate's evaluation
-    via disk reports and Redis session state.
+    via disk reports.
     If 'since' timestamp is provided, only reports created/modified at or after 'since' are returned.
     """
     # 1. Check if finalized report exists on disk

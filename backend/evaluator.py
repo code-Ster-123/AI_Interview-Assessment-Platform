@@ -23,7 +23,6 @@ def evaluate_interview_data(
     """
     Synchronous core evaluation function using the same model as resume generation
     (default: gemini-3.1-flash-lite) with structured JSON output.
-    Can be run directly or inside a Celery background worker task.
     """
     raw_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     api_key = raw_key.strip().strip('"').strip("'") if raw_key else None
@@ -33,7 +32,6 @@ def evaluate_interview_data(
     client = genai.Client(api_key=api_key)
 
     eval_model = (os.getenv("EVALUATION_MODEL") or os.getenv("RESUME_MODEL", "gemini-3.1-flash-lite")).strip().strip('"').strip("'")
-    fallback_model = (os.getenv("RESUME_FALLBACK_MODEL", "gemini-2.5-flash")).strip().strip('"').strip("'")
 
     # Normalize transcript turns
     formatted_turns = []
@@ -71,7 +69,7 @@ def evaluate_interview_data(
         )
     questions_text = "\n\n".join(questions_context)
 
-    evaluation_prompt = f"""You are a principal engineer conducting an objective, rigorous post-interview evaluation for the role of {role_title}.
+    evaluation_prompt = f"""You are a senior hiring panelist with deep experience hiring for the role of {role_title}. Conduct an objective, rigorous post-interview evaluation, judging answers by the standards of that profession.
 
 CANDIDATE ID: {candidate_id}
 LOCALE: {locale}
@@ -85,32 +83,30 @@ COMPLETE INTERVIEW TRANSCRIPT:
 INSTRUCTIONS:
 1. Objectively evaluate whether the candidate met each specific mandate criterion for each question.
 2. For every criterion, provide an exact evidence quote or close paraphrase from the candidate's speech.
-3. Assess technical depth (1-5), communication clarity (1-5), and assign an overall calibrated score (1-5).
+3. Assess role-specific depth of knowledge and skill (1-5, reported as technical_depth_score), communication clarity (1-5), and assign an overall calibrated score (1-5).
 4. Identify any red flags, non-answers, hallucinations, or evasions under red_flags_or_anomalies.
 5. Provide a concise, hiring-manager-ready executive summary and recommendation (STRONG HIRE, HIRE, LEAN HIRE, NO HIRE).
 """
 
     logger.info(f"Starting post-interview evaluation with {eval_model} for candidate: {candidate_id}...")
 
-    try:
-        response = client.models.generate_content(
-            model=eval_model,
-            contents=evaluation_prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=FinalInterviewReport,
-                temperature=0.2,
-            ),
-        )
-        report_data = FinalInterviewReport.model_validate_json(response.text)
-    except Exception as e:
-        logger.error(f"Structured evaluation error with {eval_model}: {e}. Retrying with fallback model {fallback_model}...")
-        response = client.models.generate_content(
-            model=fallback_model,
-            contents=f"{evaluation_prompt}\n\nRespond with valid JSON matching the FinalInterviewReport schema.",
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        report_data = FinalInterviewReport.model_validate_json(response.text)
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=FinalInterviewReport,
+        temperature=0.2,
+    )
+    report_data = None
+    for attempt in (1, 2):
+        try:
+            response = client.models.generate_content(
+                model=eval_model, contents=evaluation_prompt, config=config
+            )
+            report_data = FinalInterviewReport.model_validate_json(response.text)
+            break
+        except Exception as e:
+            if attempt == 2:
+                raise
+            logger.error(f"Structured evaluation error with {eval_model}: {e}. Retrying once...")
 
     # Save report to backend/evaluations/
     eval_dir = os.path.join(os.path.dirname(__file__), "evaluations")
@@ -123,11 +119,11 @@ INSTRUCTIONS:
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(report_data.model_dump(), f, indent=2)
 
-    logger.info(f"============================================================")
+    logger.info("=" * 60)
     logger.info(f"✅ INTERVIEW EVALUATION COMPLETED FOR {candidate_id}")
     logger.info(f"Recommendation: {report_data.recommendation} | Overall Score: {report_data.overall_score}/5")
     logger.info(f"Report saved to: {filepath}")
-    logger.info(f"============================================================")
+    logger.info("=" * 60)
 
     return report_data
 

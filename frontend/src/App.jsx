@@ -52,6 +52,8 @@ function App() {
 
   // Bridge state: Stores custom question bank generated from resume
   const [customSession, setCustomSession] = useState(null);
+  // Role used when there is no resume-based question bank (any profession)
+  const [roleTitle, setRoleTitle] = useState("");
 
   const connectToAgent = async () => {
     setIsLoading(true);
@@ -65,8 +67,11 @@ function App() {
       const sessionParam = customSession?.sessionId
         ? `&session_id=${encodeURIComponent(customSession.sessionId)}`
         : "";
+      const roleParam = !customSession && roleTitle.trim()
+        ? `&role_title=${encodeURIComponent(roleTitle.trim())}`
+        : "";
       const res = await fetch(
-        `${trimmedBackend}/api/token?room_name=${encodeURIComponent(roomName)}&identity=${encodeURIComponent(identity)}${sessionParam}`
+        `${trimmedBackend}/api/token?room_name=${encodeURIComponent(roomName)}&identity=${encodeURIComponent(identity)}${sessionParam}${roleParam}`
       );
 
       if (!res.ok) {
@@ -192,8 +197,8 @@ function App() {
             <Radio size={20} color="#ffffff" />
           </div>
           <div>
-            <div className="brand-title">AI Technical Interview Suite</div>
-            <div className="brand-subtitle">Gemini 3.1 Flash-Lite & Live Duplex Voice</div>
+            <div className="brand-title">AI Interview Suite</div>
+            <div className="brand-subtitle">Gemini LLM with self-hosted Parakeet STT and Kitten TTS</div>
           </div>
         </div>
 
@@ -211,7 +216,7 @@ function App() {
             <button
               className={`nav-tab ${viewMode === "interview" ? "active" : ""}`}
               onClick={() => setViewMode("interview")}
-              title="Real-time Full-Duplex Voice Interview"
+              title="Live voice interview"
             >
               <Radio size={15} />
               <span>Voice Interview</span>
@@ -228,9 +233,9 @@ function App() {
             </button>
           </div>
 
-          <span style={{ fontSize: "0.8rem", color: "#64748b" }}>
+          <span style={{ fontSize: "0.8rem", color: "var(--graphite)" }}>
             {token ? (
-              <span style={{ color: "#34d399", display: "inline-flex", alignItems: "center", gap: "6px" }}>
+              <span style={{ color: "var(--live)", display: "inline-flex", alignItems: "center", gap: "6px" }}>
                 <span className="status-dot active" /> Interview Live
               </span>
             ) : (
@@ -274,11 +279,11 @@ function App() {
           !token ? (
             <div className="glass-card">
               <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "0.25rem" }}>
-                <Sparkles size={20} color="#818cf8" />
-                <h2 className="card-title" style={{ margin: 0 }}>Start Technical Interview</h2>
+                <Sparkles size={20} color="#2B4C7E" />
+                <h2 className="card-title" style={{ margin: 0 }}>Start an interview</h2>
               </div>
               <p className="card-desc">
-                Real-time duplex technical assessment with adaptive mandate probing, injection defense, and automated hiring evaluation reports.
+                A live voice interview for any role. The interviewer adapts its follow-ups to the role, and you get an evaluation report when it ends.
               </p>
 
               {/* Personalized Question Bank Active Callout */}
@@ -292,7 +297,7 @@ function App() {
                     <button
                       className="clear-bank-btn"
                       onClick={() => setCustomSession(null)}
-                      title="Revert back to default ML Engineer questions"
+                      title="Switch back to the general question bank"
                     >
                       <X size={14} /> Clear
                     </button>
@@ -302,20 +307,35 @@ function App() {
                     <div className="bank-phases-row">
                       <span className="phase-pill situational">1. Situational</span>
                       <span className="phase-pill behavioural">2. Behavioural</span>
-                      <span className="phase-pill technical">3. Technical</span>
+                      <span className="phase-pill technical">3. Role-specific</span>
                     </div>
                   </div>
                 </div>
               ) : (
-                <div className="default-bank-notice">
-                  <span>ℹ️ Using default question bank (Senior Machine Learning Engineer).</span>
-                  <button
-                    className="switch-to-generator-link"
-                    onClick={() => setViewMode("assessment")}
-                  >
-                    Upload Resume for Personalized Questions →
-                  </button>
-                </div>
+                <>
+                  <div className="input-group">
+                    <label className="input-label" htmlFor="role-title">Role you're hiring for</label>
+                    <input
+                      id="role-title"
+                      type="text"
+                      className="input-field"
+                      value={roleTitle}
+                      onChange={(e) => setRoleTitle(e.target.value)}
+                      placeholder="e.g. Registered Nurse, Account Executive, Backend Engineer"
+                    />
+                  </div>
+                  <div className="default-bank-notice">
+                    <span>
+                      Using the general question bank{roleTitle.trim() ? `, tailored to ${roleTitle.trim()}` : ""}.
+                    </span>
+                    <button
+                      className="switch-to-generator-link"
+                      onClick={() => setViewMode("assessment")}
+                    >
+                      Upload a resume for personalised questions
+                    </button>
+                  </div>
+                </>
               )}
 
               <div className="input-group">
@@ -351,11 +371,11 @@ function App() {
                 />
               </div>
 
-              <div style={{ background: "rgba(99, 102, 241, 0.08)", border: "1px solid rgba(99, 102, 241, 0.2)", borderRadius: "8px", padding: "0.75rem", marginBottom: "1.25rem" }}>
-                <div style={{ fontSize: "0.8rem", color: "#a5b4fc", fontWeight: 600, marginBottom: "4px" }}>
+              <div style={{ background: "var(--accent-wash)", border: "1px solid var(--accent-line)", borderRadius: "8px", padding: "0.75rem", marginBottom: "1.25rem" }}>
+                <div style={{ fontSize: "0.8rem", color: "var(--accent)", fontWeight: 600, marginBottom: "4px" }}>
                   💡 Open Speaker AEC Calibration
                 </div>
-                <div style={{ fontSize: "0.75rem", color: "#cbd5e1", lineHeight: 1.4 }}>
+                <div style={{ fontSize: "0.75rem", color: "var(--ink)", lineHeight: 1.4 }}>
                   Client acoustic cancellation is enforced. If running over laptop speakers, push Spacebar or mute to interrupt smoothly.
                 </div>
               </div>

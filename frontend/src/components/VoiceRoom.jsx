@@ -34,6 +34,25 @@ export function VoiceRoom({ onDisconnect }) {
   const [echoShield, setEchoShield] = useState(true);
   const isAgentSpeaking = agentState === "speaking";
 
+  // Set when the agent reports its closing remarks are done. We only switch to the
+  // evaluation page once the interviewer's audio has actually stopped on this device.
+  const [exitRequested, setExitRequested] = useState(false);
+  useEffect(() => {
+    if (!exitRequested) return;
+    const leave = () => {
+      if (room) room.disconnect();
+      if (onDisconnect) onDisconnect();
+    };
+    // Still speaking: wait for the state to change (safety net in case it never does).
+    if (isAgentSpeaking) {
+      const fallback = setTimeout(leave, 20000);
+      return () => clearTimeout(fallback);
+    }
+    // Speech ended: short tail so the last syllable isn't clipped by the jitter buffer.
+    const tail = setTimeout(leave, 1200);
+    return () => clearTimeout(tail);
+  }, [exitRequested, isAgentSpeaking, room, onDisconnect]);
+
   const handleEndCall = () => {
     if (isConcluding) {
       // Second click: force immediate skip to evaluation report
@@ -63,12 +82,8 @@ export function VoiceRoom({ onDisconnect }) {
         console.warn("Could not publish END_INTERVIEW signal:", e);
       }
     }
-
-    // Graceful safety timeout: auto-disconnect if agent doesn't send completion ack
-    setTimeout(() => {
-      if (room) room.disconnect();
-      if (onDisconnect) onDisconnect();
-    }, 9000);
+    // No timer here: we leave only when the agent sends CONCLUSION_COMPLETED and its
+    // audio has stopped (see the exitRequested effect). Clicking again skips immediately.
   };
 
   // Sync mic active state
@@ -124,8 +139,8 @@ export function VoiceRoom({ onDisconnect }) {
           return;
         }
         if (data.type === "CONCLUSION_COMPLETED") {
-          if (room) room.disconnect();
-          if (onDisconnect) onDisconnect();
+          // Don't leave yet: the goodbye audio is still buffered client-side.
+          setExitRequested(true);
           return;
         }
         if (data.type === "transcription" || data.message) {
@@ -158,6 +173,42 @@ export function VoiceRoom({ onDisconnect }) {
     };
   }, [room]);
 
+  // LiveKit Agents 1.x publishes live captions as text streams on "lk.transcription":
+  // the agent's speech arrives as incremental chunks, the candidate's (Parakeet STT) as
+  // per-segment updates. Upsert one log entry per segment id.
+  useEffect(() => {
+    if (!room) return;
+    const TOPIC = "lk.transcription";
+
+    const handleTranscription = async (reader, participantInfo) => {
+      const attrs = reader.info?.attributes || {};
+      const segmentId = attrs["lk.segment_id"] || reader.info?.id;
+      const sender = participantInfo?.identity === room.localParticipant?.identity ? "User" : "Agent";
+      const time = new Date().toLocaleTimeString();
+      let text = "";
+      try {
+        for await (const chunk of reader) {
+          text += chunk;
+          const current = text;
+          setTranscripts((prev) => {
+            const idx = prev.findIndex((t) => t.id === segmentId);
+            if (idx === -1) return [...prev, { id: segmentId, sender, text: current, time }];
+            const next = prev.slice();
+            next[idx] = { ...next[idx], text: current };
+            return next;
+          });
+        }
+      } catch (e) {
+        console.warn("Transcription stream error:", e);
+      }
+    };
+
+    room.registerTextStreamHandler(TOPIC, handleTranscription);
+    return () => {
+      room.unregisterTextStreamHandler(TOPIC);
+    };
+  }, [room]);
+
   const toggleMicrophone = async () => {
     if (localParticipant) {
       const nextState = !micActive;
@@ -179,9 +230,9 @@ export function VoiceRoom({ onDisconnect }) {
       case "listening":
         return "Listening to you...";
       case "thinking":
-        return "Gemini 3.8 is thinking...";
+        return "Interviewer is thinking...";
       case "speaking":
-        return "Gemini 3.8 is speaking...";
+        return "Interviewer is speaking...";
       default:
         return "Agent Ready";
     }
@@ -245,7 +296,7 @@ export function VoiceRoom({ onDisconnect }) {
         <button
           className="interrupt-pill-btn"
           onClick={handleManualInterrupt}
-          title="Interrupt Gemini and speak"
+          title="Interrupt the interviewer and speak"
         >
           <Hand size={14} />
           <span>Tap or press <strong>Space</strong> to interrupt</span>
@@ -256,7 +307,7 @@ export function VoiceRoom({ onDisconnect }) {
       {isConcluding && (
         <div className="concluding-callout-banner">
           <Sparkles size={16} className="sparkle-icon" />
-          <span>Gemini is delivering concluding remarks... (Click End Call again to skip directly to evaluation)</span>
+          <span>The interviewer is delivering concluding remarks... (Click End Call again to skip directly to evaluation)</span>
         </div>
       )}
 
@@ -283,21 +334,21 @@ export function VoiceRoom({ onDisconnect }) {
       {/* Transcript container */}
       <div className="transcript-card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
-          <span style={{ fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em", color: "#64748b", fontWeight: "600" }}>
+          <span style={{ fontSize: "0.75rem", color: "var(--graphite)", fontWeight: "600" }}>
             Conversation Log
           </span>
-          <span style={{ fontSize: "0.72rem", color: "#475569" }}>
+          <span style={{ fontSize: "0.72rem", color: "var(--graphite)" }}>
             {echoShield ? "AEC + Echo Shield Active" : "Full Duplex (Headphones)"}
           </span>
         </div>
 
         {transcripts.length === 0 ? (
-          <div style={{ color: "#64748b", fontSize: "0.85rem", fontStyle: "italic", textAlign: "center", padding: "1rem" }}>
-            Speak into your microphone to talk with Gemini.
+          <div style={{ color: "var(--graphite)", fontSize: "0.85rem", fontStyle: "italic", textAlign: "center", padding: "1rem" }}>
+            Speak into your microphone to talk with the interviewer.
           </div>
         ) : (
           transcripts.map((t, idx) => (
-            <div key={idx} className="transcript-entry">
+            <div key={t.id || idx} className="transcript-entry">
               <span className={`transcript-sender ${t.sender.toLowerCase()}`}>
                 {t.sender} <span style={{ opacity: 0.5 }}>{t.time}</span>
               </span>

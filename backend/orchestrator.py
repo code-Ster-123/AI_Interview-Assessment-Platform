@@ -1,60 +1,72 @@
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional
-from schemas import QuestionItem, TranscriptTurn
+from schemas import GENERAL_ROLE, QuestionItem, TranscriptTurn
 
 logger = logging.getLogger("interview-orchestrator")
 
 
-def get_default_question_bank() -> List[QuestionItem]:
-    """Default question bank for a Senior Machine Learning Engineer."""
+def get_default_question_bank(role_title: str = GENERAL_ROLE) -> List[QuestionItem]:
+    """General question bank used when no resume was uploaded. Works for any role:
+    the role-specific question is phrased around whatever role is being hired for."""
+    role = role_title if role_title and role_title != GENERAL_ROLE else None
+    in_role = f"as a {role}" if role else "in your field"
     return [
         QuestionItem(
-            id="Q1_RESUME",
-            phase="RESUME_VALIDATION",
-            question_text="Could you walk me through an end-to-end machine learning system you deployed to production, specifically explaining how you handled data drift and model monitoring in your pipeline?",
-            mandate_criteria=[
-                "Describes an actual production ML system architecture (feature ingestion, serving, latency constraints)",
-                "Explains drift detection techniques (e.g. KS test, PSI, embedding drift, or prediction distribution shifts)",
-                "Articulates automated alerting, fallback heuristics, or retraining triggers"
-            ],
-            max_probes=2,
-            simpler_question="At a high level, how do you know when a machine learning model deployed in production starts degrading, and what is data drift?"
-        ),
-        QuestionItem(
-            id="Q2_CORE_TECH",
-            phase="CORE_TECHNICAL",
-            question_text="In large language model inference, how does Multi-Query Attention and KV cache optimization improve throughput and memory footprint compared to standard Multi-Head Attention?",
-            mandate_criteria=[
-                "Explains the quadratic/linear KV cache memory footprint during autoregressive token generation",
-                "Clarifies how Multi-Query Attention (MQA) or Grouped-Query Attention (GQA) reduces memory bandwidth bottlenecks by sharing key/value heads",
-                "Distinguishes compute-bound prefill phase versus memory-bandwidth-bound decode phase"
-            ],
-            max_probes=2,
-            simpler_question="At a high level, why does generating text token-by-token with an LLM consume significant memory, or what is the purpose of caching during attention?"
-        ),
-        QuestionItem(
-            id="Q3_SITUATIONAL",
+            id="Q1_SITUATIONAL",
             phase="SITUATIONAL",
-            question_text="Suppose your real-time ML recommendation service experiences sudden P99 latency spikes of 5 seconds during high-traffic surges. How would you systematically diagnose and mitigate this bottleneck?",
+            question_text=(
+                f"Imagine that in your first month {in_role}, an important deadline is at risk because "
+                "two people you depend on want conflicting things from you. How would you handle it?"
+            ),
             mandate_criteria=[
-                "Outlines a structured isolation methodology across network, feature store IO, batching, and GPU inference",
-                "Provides concrete engineering mitigations (e.g. dynamic request batching, model quantization/TensorRT, caching, asynchronous fallbacks)",
-                "Defines graceful degradation strategies to ensure strict SLA/SLO adherence"
+                "Clarifies the goal and what is actually at stake before acting",
+                "Communicates directly with the people involved and sets expectations",
+                "Proposes a concrete plan, including what they would trade off and why",
             ],
             max_probes=2,
-            simpler_question="If a backend service or API suddenly gets very slow under heavy user traffic, where would you check first to find and fix the bottleneck?"
-        )
+            simpler_question="When two people ask you for different things at the same time, how do you decide what to do first?",
+        ),
+        QuestionItem(
+            id="Q2_BEHAVIOURAL",
+            phase="BEHAVIOURAL",
+            question_text=(
+                "Tell me about a piece of work you are most proud of. What was your part in it, "
+                "what made it difficult, and how did it turn out?"
+            ),
+            mandate_criteria=[
+                "Describes a specific, real situation rather than a general habit",
+                "Separates their own contribution from the team's",
+                "Explains the outcome and what they learned or would do differently",
+            ],
+            max_probes=2,
+            simpler_question="Can you tell me about any task or project you finished recently and how it went?",
+        ),
+        QuestionItem(
+            id="Q3_ROLE_SPECIFIC",
+            phase="ROLE_SPECIFIC",
+            question_text=(
+                f"What do you see as the most important skill for doing well {in_role}, and can you walk me "
+                "through a real time you used it to solve a problem?"
+            ),
+            mandate_criteria=[
+                "Names a skill that is genuinely central to the role and explains why",
+                "Gives a concrete example showing hands-on depth, not surface familiarity",
+                "Explains their reasoning and the choices they made along the way",
+            ],
+            max_probes=2,
+            simpler_question="What is one thing you are good at in your work, and how do you use it day to day?",
+        ),
     ]
 
 
 class InterviewOrchestrator:
-    """Simple linear state tracker for 3-question technical interview session."""
+    """Simple linear state tracker for a 3-question interview session."""
 
     def __init__(
         self,
         candidate_id: str = "candidate-default",
-        role_title: str = "Senior Machine Learning Engineer",
+        role_title: str = GENERAL_ROLE,
         locale: str = "en-US",
         questions: Optional[List[QuestionItem]] = None,
     ):
@@ -71,7 +83,7 @@ class InterviewOrchestrator:
                 elif isinstance(q, dict):
                     normalized_q.append(QuestionItem.model_validate(q))
 
-        self.questions: List[QuestionItem] = normalized_q if normalized_q else get_default_question_bank()
+        self.questions: List[QuestionItem] = normalized_q if normalized_q else get_default_question_bank(role_title)
         self.current_idx: int = 0
         self.current_probe_count: int = 0
         self.transcript: List[TranscriptTurn] = []

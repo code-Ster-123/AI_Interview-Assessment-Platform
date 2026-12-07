@@ -1,10 +1,11 @@
 import logging
+from schemas import QUESTION_CATEGORIES
 from typing import List, Tuple, Dict, Optional
 from resume_schemas import InterviewQuestion, CandidateProfile
 
 logger = logging.getLogger("validation-service")
 
-VALID_CATEGORIES = {"Situational", "Behavioural", "Technical"}
+VALID_CATEGORIES = set(QUESTION_CATEGORIES)
 VALID_DIFFICULTIES = {"Entry", "Mid-Level", "Senior", "Lead / Staff"}
 
 
@@ -52,15 +53,15 @@ def validate_single_question(q: InterviewQuestion, profile: CandidateProfile) ->
         " ".join(c.lower() for c in q.expected_concepts)
     ])
 
-    if q.category == "Technical":
-        # Technical question must connect to a listed skill, technology, or project
+    if q.category == "Role-specific":
+        # Role-specific question must connect to a listed skill, tool, or project
         has_skill_match = any(skill in combined_corpus for skill in all_skills_lower)
         has_tech_match = any(tech in combined_corpus for tech in all_tech_lower)
         has_project_match = any(proj in combined_corpus for proj in all_project_names_lower)
         has_evidence = bool(q.source_evidence and len(q.source_evidence.strip()) > 5)
 
         if not (has_skill_match or has_tech_match or has_project_match or has_evidence):
-            return False, "Technical question lacks grounding in candidate's listed skills, technologies, or projects."
+            return False, "Role-specific question lacks grounding in the candidate's listed skills, tools, or projects."
 
     elif q.category == "Behavioural":
         # Behavioural question must connect to a project or explicit responsibility
@@ -73,8 +74,13 @@ def validate_single_question(q: InterviewQuestion, profile: CandidateProfile) ->
         # Situational must present a realistic scenario aligned with domain or experience level
         if len(profile.domains) > 0:
             has_domain = any(domain in combined_corpus for domain in all_domains_lower)
-            # Accept if domain matches or general system engineering context
-            if not has_domain and not any(term in combined_corpus for term in ["system", "production", "service", "pipeline", "team", "scale", "feature"]):
+            # Accept if the domain matches or the question is clearly framed as a workplace scenario
+            scenario_terms = [
+                "imagine", "suppose", "scenario", "situation", "what would you do", "how would you",
+                "team", "client", "customer", "patient", "stakeholder", "deadline", "manager", "project",
+            ]
+            has_skill = any(skill in combined_corpus for skill in all_skills_lower)
+            if not (has_domain or has_skill or any(term in combined_corpus for term in scenario_terms)):
                 return False, "Situational question does not align with the candidate's domains of expertise."
 
     return True, None
@@ -88,7 +94,7 @@ def validate_question_set(
     Validates the complete set of questions.
     Checks:
     - Exactly 3 questions
-    - Exactly 1 Situational, 1 Behavioural, 1 Technical
+    - Exactly 1 Situational, 1 Behavioural, 1 Role-specific
     - Distinctness / non-duplication
     - Individual question validity
     
@@ -99,7 +105,7 @@ def validate_question_set(
     valid: List[InterviewQuestion] = []
 
     # Check categories coverage
-    category_counts = {"Situational": 0, "Behavioural": 0, "Technical": 0}
+    category_counts = {c: 0 for c in QUESTION_CATEGORIES}
     for q in questions:
         if q.category in category_counts:
             category_counts[q.category] += 1

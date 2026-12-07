@@ -1,0 +1,10 @@
+# PyPI's default torch wheels target CUDA 13, which needs an NVIDIA driver newer than 576.x
+# (CUDA 12.9). Pull CUDA 12.9 builds so KittenTTS actually runs on the GPU.
+--extra-index-url https://download.pytorch.org/whl/cu129
+torch==2.13.0+cu129
+torchaudio==2.11.0+cu129
+kittenml==0.9.9
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+soundfile
+numpy

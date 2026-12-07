@@ -83,3 +83,8 @@ backend/custom_questions/*.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Self-hosted speech servers (cloned repo; venvs are covered above)
+
+# Interview traces (contain candidate transcripts)
+backend/traces/
