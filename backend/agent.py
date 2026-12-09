@@ -1,160 +1,125 @@
-import os
-import json
-import asyncio
-import logging
-from dotenv import load_dotenv
+"""Realtime interview agent.
 
+LiveKit owns the audio: Silero VAD, the v1-mini end-of-turn model, Moonshine STT, KittenTTS.
+This file owns one thing: what to do with the candidate's answer.
+
+Per answer:
+  1. Candidate speaks and pauses. VAD + end-of-turn model commit a *provisional* turn
+     (min endpointing delay 1 s).
+  2. The text is appended to the answer buffer and Gemini evaluates the whole buffer right away.
+  3. In parallel a gate runs. It opens when BOTH hold:
+       - silence: 2 s since the last detected speech (not from EOT), so the waits overlap;
+       - STT settled: Moonshine has transcribed all audio up to the end of speech and delivered
+         its final text. The answer text comes from those STT finals, not from LiveKit's commit,
+         so a slow STT can never leave the tail of an answer out of the decision.
+     A final that arrives while the gate is closed is appended and the evaluation restarts.
+  4. If the candidate speaks again before the gate expires, the gate is cancelled and the
+     evaluation is thrown away. The new speech is appended and the cycle restarts.
+  5. Gate expired + decision ready -> act: ADVANCE / PROBE / REPHRASE / WAIT, or conclude after
+     the last question. Spoken text streams from Gemini straight into KittenTTS.
+"""
+import asyncio
+import json
+import logging
+import os
+
+from dotenv import load_dotenv
 from livekit import rtc
 from livekit.agents import (
-    Agent,
-    AgentSession,
-    AutoSubscribe,
-    JobContext,
-    JobProcess,
-    WorkerOptions,
-    cli,
-    function_tool,
-    llm,
+    Agent, AgentSession, AutoSubscribe, JobContext, JobProcess, WorkerOptions, cli, inference, llm,
 )
+from livekit.agents.llm import StopResponse
 from livekit.plugins import google, openai, silero
 
-from orchestrator import InterviewOrchestrator
-from schemas import GENERAL_ROLE, TranscriptTurn
-from prompts import get_interviewer_instructions
+import decider
 from evaluator import generate_evaluation_report
-from session_store import SessionStore
-from moonshine_stt import from_env as moonshine_from_env
 from interview_fsm import (
-    CONVERSATION_PHASES,
-    DONE_PHASES,
-    BufferWriter,
-    InterviewFSM,
-    Phase,
-    ResumeState,
-    TurnTracker,
-    find_resumable,
+    CONVERSATION_PHASES, DONE_PHASES, BufferWriter, InterviewFSM, Phase, ResumeState,
+    TurnState as T, find_resumable,
 )
+from moonshine_stt import from_env as moonshine_from_env
+from orchestrator import InterviewOrchestrator
+from prompts import get_decision_instructions
+from schemas import GENERAL_ROLE, TranscriptTurn
+from session_store import SessionStore
 
-# Load environment configuration
 load_dotenv()
-
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("interviewer")
 
 
 def _env(name: str, default: str) -> str:
-    """Read an env var, tolerating stray quotes/whitespace from .env files."""
     return (os.getenv(name) or default).strip().strip('"').strip("'")
 
 
-# A failed session is restarted in-process at most this many times per interview.
+ENDPOINT_MIN_DELAY = float(_env("ENDPOINT_MIN_DELAY", "1.0"))   # provisional EOT after this much silence
+ENDPOINT_MAX_DELAY = float(_env("ENDPOINT_MAX_DELAY", "3.0"))   # ...or this much if the EOT model says "not done"
+SILENCE_GATE_S = float(_env("SILENCE_GATE_S", "2.0"))           # measured from the last detected speech
+STT_SETTLE_TIMEOUT_S = float(_env("STT_SETTLE_TIMEOUT_S", "5.0"))  # max wait for STT to finish the turn's audio
+WAIT_MAX_S = float(_env("WAIT_MAX_S", "4.0"))                   # after a WAIT, decide anyway after this silence
+DECISION_TIMEOUT_S = float(_env("DECISION_TIMEOUT_S", "10"))
 MAX_RECOVERIES = int(_env("MAX_SESSION_RECOVERIES", "2"))
-# A new job resumes an interrupted interview if its trace was written within this window.
 RESUME_WINDOW_S = float(_env("RESUME_WINDOW_S", "600"))
 CONTROL_TOPIC = "interview_control"
+
+FALLBACK_LINE = "Sorry, I lost my train of thought for a second. Could you say a little more about that?"
 CLOSING_LINE = (
     "That was the last question, so we're all done. Thank you for your time and your thoughtful answers today. "
     "Your evaluation report is being generated now. Have a wonderful day!"
 )
+EXPLICIT_CLOSING_LINE = (
+    "Thank you for your time today. Your evaluation report is being generated now. Have a wonderful day!"
+)
 
 
 def prewarm(proc: JobProcess):
-    """Prewarm function executed in idle processes to eliminate cold-start latency."""
-    logger.info("Pre-warming interviewer worker process...")
-    # Silero VAD gates the self-hosted STT and decides turn boundaries.
-    proc.userdata["vad"] = silero.VAD.load(
-        min_silence_duration=float(_env("VAD_MIN_SILENCE", "0.55")),
-    )
-    # Moonshine streaming STT runs in-process; load the model before a candidate joins.
-    stt_engine = moonshine_from_env()
-    stt_engine.transcriber()
-    proc.userdata["stt"] = stt_engine
+    """Load VAD and STT in idle worker processes so a joining candidate pays no cold start."""
+    proc.userdata["vad"] = silero.VAD.load(min_silence_duration=float(_env("VAD_MIN_SILENCE", "0.55")))
+    stt = moonshine_from_env()
+    stt.transcriber()
+    proc.userdata["stt"] = stt
 
 
-def _instructions_for(orchestrator: InterviewOrchestrator) -> str:
-    q = orchestrator.get_active_question()
-    return get_interviewer_instructions(
-        role_title=orchestrator.role_title,
-        locale=orchestrator.locale,
-        active_question=q.question_text if q else "Introduction",
-        mandate_criteria=q.mandate_criteria if q else [],
-        current_probe=orchestrator.current_probe_count,
-        max_probes=q.max_probes if q else 2,
-        q_num=orchestrator.current_idx + 1,
-        total_q=len(orchestrator.questions),
-        simpler_question=getattr(q, "simpler_question", None) if q else None,
-    )
-
-
-class InterviewFunctionContext:
-    """Exposes the LLM tools. All state lives in the runtime's orchestrator and FSM."""
+class InterviewAgent(Agent):
+    """Hands each committed turn to the runtime; StopResponse stops LiveKit's own LLM reply."""
 
     def __init__(self, runtime: "InterviewRuntime"):
+        super().__init__(instructions="Turns are handled by InterviewRuntime.")
         self.runtime = runtime
 
-    @function_tool(
-        name="advance_to_next_question",
-        description=(
-            "Call this function when the candidate answers the question, when the candidate asks to skip or move "
-            "to the next question, or after concluding a simpler follow-up. The system itself then asks the next "
-            "question (or closes the interview), so do not ask or announce it yourself."
-        ),
-    )
-    async def advance_to_next_question(self) -> None:
-        """Advance the interview to the next question or trigger conclusion if on the last question."""
-        rt = self.runtime
-        rt.tracker.on_tool_start("advance_to_next_question")
+    async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         try:
-            orchestrator = rt.orchestrator
-            next_q = orchestrator.advance_question()
-            rt.fsm.set_question(orchestrator.current_idx, "tool:advance_to_next_question",
-                                total=len(orchestrator.questions))
-
-            if next_q:
-                if rt.agent is not None:
-                    try:
-                        await rt.agent.update_instructions(_instructions_for(orchestrator))
-                    except Exception as e:
-                        rt.fsm.error("update_instructions", e)
-                # Spoken straight after the model's acknowledgement via TTS only. Returning None
-                # means LiveKit makes no second LLM call, so there is no silent gap for the
-                # candidate to fill (or for a Gemini 503 to break).
-                rt.say(next_q.question_text)
-                rt.fsm.event("question_asked", source="tool", question_idx=orchestrator.current_idx)
-                return None
-
-            asyncio.create_task(rt.conclude(reason="completed"))
-            return None
-        finally:
-            rt.tracker.on_tool_end("advance_to_next_question")
+            self.runtime.on_turn_committed(new_message.text_content or "")
+        except Exception as e:
+            self.runtime.fsm.error("on_turn_committed", e)
+        raise StopResponse()
 
 
 class InterviewRuntime:
-    """Owns one interview: explicit state machine, the live AgentSession, recovery and wrap-up."""
-
     def __init__(self, ctx: JobContext, fsm: InterviewFSM, orchestrator: InterviewOrchestrator,
                  candidate_id: str, role_phrase: str, engines: dict):
-        self.ctx = ctx
-        self.fsm = fsm
-        self.tracker = TurnTracker(fsm)
-        self.orchestrator = orchestrator
-        self.candidate_id = candidate_id
-        self.role_phrase = role_phrase
-        self.engines = engines
-        self.fnc_ctx = InterviewFunctionContext(self)
-        self.tools = [self.fnc_ctx.advance_to_next_question]
+        self.ctx, self.fsm, self.orchestrator = ctx, fsm, orchestrator
+        self.candidate_id, self.role_phrase, self.engines = candidate_id, role_phrase, engines
         self.session: AgentSession | None = None
-        self.agent: Agent | None = None
         self.session_alive = False
         self.recoveries = 0
-        self._candidate_buf: list[str] = []
         self.failed_from: Phase | None = None
         self._phase_lock = asyncio.Lock()
+        # Answer state
+        self._answer: list[str] = []                # committed fragments of the current answer
+        self._dialog: list[tuple[str, str]] = []    # (speaker, text) for the active question
+        self._speech_end = 0.0                      # loop time the candidate last stopped speaking
+        self._eval_id = 0
+        self._pending: asyncio.Task | None = None   # evaluation that speech can still invalidate
+        self._acting: asyncio.Task | None = None    # decision being carried out (not cancellable)
+        # STT: when Moonshine reports finals and flushes itself, the answer is built from its
+        # finals and the gate waits until a flush requested after the last speech has completed.
+        self._stt_settled = asyncio.Event()
+        self._stt_settled.set()
+        self._stt_hooked = False
 
-    # ------------------------------------------------------------ helpers
+    # ------------------------------------------------------------------ helpers
     def _guard(self, name, fn):
-        """Wrap an event handler so a bug in it is traced instead of silently swallowed."""
         def handler(*args, **kwargs):
             try:
                 fn(*args, **kwargs)
@@ -162,194 +127,349 @@ class InterviewRuntime:
                 self.fsm.error(f"handler:{name}", e)
         return handler
 
-    def candidate_present(self) -> bool:
-        return any(p.identity == self.candidate_id for p in self.ctx.room.remote_participants.values())
-
-    async def publish_control(self, payload: dict) -> None:
-        try:
-            await self.ctx.room.local_participant.publish_data(
-                json.dumps(payload).encode("utf-8"), reliable=True, topic=CONTROL_TOPIC
-            )
-            self.fsm.event("control_sent", **payload)
-        except Exception as e:
-            self.fsm.error("publish_control", e, payload=payload)
+    def _turn(self, to: T, cause: str, **attrs) -> None:
+        if self.fsm.turn != to:
+            self.fsm.transition_turn(to, cause, **attrs)
 
     def _record(self, speaker: str, text: str) -> None:
         self.fsm.transcript(speaker, text)
         self.orchestrator.append_transcript(speaker, text)
         logger.info(f"[{speaker.upper()}]: {text}")
 
-    def _add_candidate_text(self, text: str) -> None:
-        # Streaming STT finalises phrase by phrase; keep one transcript entry per answer.
-        self._candidate_buf.append(text)
+    def candidate_present(self) -> bool:
+        return any(p.identity == self.candidate_id for p in self.ctx.room.remote_participants.values())
 
-    def flush_candidate(self) -> None:
-        if self._candidate_buf:
-            text, self._candidate_buf = " ".join(self._candidate_buf), []
-            self._record("candidate", text)
+    async def publish_control(self, payload: dict) -> None:
+        try:
+            await self.ctx.room.local_participant.publish_data(
+                json.dumps(payload).encode("utf-8"), reliable=True, topic=CONTROL_TOPIC)
+            self.fsm.event("control_sent", **payload)
+        except Exception as e:
+            self.fsm.error("publish_control", e, payload=payload)
 
-    def say(self, text: str, allow_interruptions: bool = True):
+    def say(self, text, allow_interruptions: bool = True):
+        """Speak a string, or stream an async iterator of text into TTS. Strings are transcribed here."""
         if self.session is None or not self.session_alive:
-            self.fsm.anomaly("say_without_live_session", text=text[:80])
+            self.fsm.anomaly("say_without_live_session")
             return None
-        return self.session.say(text, allow_interruptions=allow_interruptions)
+        if isinstance(text, str):
+            self._record("interviewer", text)
+        return self.session.say(text, allow_interruptions=allow_interruptions, add_to_chat_ctx=False)
 
-    # --------------------------------------------------------- session
+    @staticmethod
+    async def _wait(handle) -> None:
+        if handle is not None:
+            try:
+                await handle.wait_for_playout()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ speech signals
+    def on_user_speech_start(self, reason: str = "candidate_resumed") -> None:
+        """VAD heard the candidate: cancel the silence gate and invalidate the evaluation."""
+        if self._pending is not None and not self._pending.done():
+            self._pending.cancel()
+            self.fsm.event("evaluation_invalidated", eval_id=self._eval_id, reason=reason)
+        self._pending = None
+
+    def on_user_speech_end(self) -> None:
+        self._speech_end = asyncio.get_running_loop().time()
+        if self._stt_hooked:
+            self._stt_settled.clear()  # this speech is not transcribed until its flush completes
+
+    def on_stt_final(self, text: str) -> None:
+        """A final line from Moonshine. Part of the current answer, wherever the turn logic is."""
+        f = self.fsm
+        text = text.strip()
+        if not text:
+            return
+        if f.phase != Phase.INTERVIEWING:
+            f.event("stt_final_ignored", phase=f.phase.value, words=len(text.split()))
+            return
+        self._answer.append(text)
+        f.event("stt_final", words=len(text.split()), parts=len(self._answer))
+        if self._pending is not None and not self._pending.done():
+            # The evaluation in flight did not see this text: redo it on the full answer.
+            self.on_user_speech_start("stt_final")
+            self._eval_id += 1
+            self._pending = asyncio.create_task(self._evaluate(self._eval_id))
+
+    def on_stt_flushed(self, requested_at: float) -> None:
+        loop_now = asyncio.get_running_loop().time()
+        covers_speech = requested_at >= self._speech_end
+        self.fsm.event("stt_flushed", lag_s=round(loop_now - requested_at, 3), covers_last_speech=covers_speech)
+        if covers_speech:
+            self._stt_settled.set()
+
+    def on_turn_committed(self, text: str) -> None:
+        """Provisional end of turn: append and evaluate the whole answer so far."""
+        f = self.fsm
+        text = text.strip()
+        if f.phase != Phase.INTERVIEWING:
+            f.event("turn_ignored", phase=f.phase.value, words=len(text.split()))
+            return
+        if not self._stt_hooked and text:
+            self._answer.append(text)  # STT without hooks: LiveKit's committed text is the answer
+        f.event("turn_committed", words=len(text.split()), buffered_words=len(" ".join(self._answer).split()))
+        if not self._answer and not text:
+            return
+        self.on_user_speech_start("newer_commit")
+        self._turn(T.THINKING, "provisional_eot")
+        self._eval_id += 1
+        self._pending = asyncio.create_task(self._evaluate(self._eval_id))
+
+    # ------------------------------------------------------------------ evaluate
+    async def _evaluate(self, eid: int, allow_wait: bool = True, not_before: float = 0.0) -> None:
+        f, orch = self.fsm, self.orchestrator
+        loop = asyncio.get_running_loop()
+        if self._acting is not None and not self._acting.done():
+            await asyncio.wait({self._acting})  # let the previous decision finish speaking first
+        if not_before:
+            await asyncio.sleep(max(0.0, not_before - loop.time()))
+        q = orch.get_active_question()
+        if q is None or f.phase != Phase.INTERVIEWING:
+            return
+        if not self._answer:
+            # LiveKit committed before any STT final reached us: wait for it (it restarts this).
+            await self._wait_for_stt(eid)
+            return
+
+        parts = len(self._answer)
+        answer = " ".join(self._answer)
+        dialog = self._dialog + [("candidate", answer)]
+        f.event("evaluation_started", eval_id=eid, question_idx=orch.current_idx,
+                parts=len(self._answer), words=len(answer.split()), allow_wait=allow_wait)
+        ctx = decider.build_context(self._instructions(allow_wait), dialog)
+        call = asyncio.create_task(decider.decide(self.engines["llm"], ctx, timeout=DECISION_TIMEOUT_S))
+        try:
+            # The gate: silence since the last speech AND STT settled. Gemini runs meanwhile.
+            t0 = loop.time()
+            gate = self._speech_end + SILENCE_GATE_S - loop.time()
+            if gate > 0:
+                await asyncio.sleep(gate)
+            stt_ok = await self._wait_for_stt(eid)
+            f.event("silence_gate_passed", eval_id=eid, waited_s=round(loop.time() - t0, 3),
+                    stt_settled=stt_ok, decision_ready=call.done())
+            decision = await call
+        except asyncio.CancelledError:
+            await self._discard(call)
+            raise
+        except Exception as e:
+            self._pending = None
+            f.error("decision_failed", e, eval_id=eid)
+            self.say(FALLBACK_LINE)
+            return
+
+        # Point of no return: from here new speech no longer invalidates this evaluation.
+        self._pending = None
+        self._acting = asyncio.current_task()
+        await self._act(eid, decision, answer, parts, dialog, q, allow_wait)
+
+    async def _wait_for_stt(self, eid: int) -> bool:
+        """Wait until STT has delivered the finals for all speech so far. False on timeout."""
+        if self._stt_settled.is_set():
+            return True
+        self.fsm.event("waiting_for_stt", eval_id=eid)
+        try:
+            await asyncio.wait_for(self._stt_settled.wait(), timeout=STT_SETTLE_TIMEOUT_S)
+            return True
+        except asyncio.TimeoutError:
+            self.fsm.anomaly("stt_settle_timeout", eval_id=eid, timeout_s=STT_SETTLE_TIMEOUT_S)
+            self._stt_settled.set()
+            return False
+
+    @staticmethod
+    async def _discard(call: asyncio.Task) -> None:
+        if not call.done():
+            call.cancel()
+        try:
+            decision = await call
+            await decision.close()
+        except BaseException:
+            pass
+
+    def _instructions(self, allow_wait: bool) -> str:
+        o = self.orchestrator
+        q = o.get_active_question()
+        return get_decision_instructions(
+            role_title=o.role_title, locale=o.locale, active_question=q.question_text,
+            mandate_criteria=q.mandate_criteria, probes_used=o.current_probe_count, max_probes=q.max_probes,
+            simpler_question=getattr(q, "simpler_question", None), allow_wait=allow_wait)
+
+    # ------------------------------------------------------------------ act
+    async def _act(self, eid, decision, answer, parts, dialog, q, allow_wait) -> None:
+        f, orch = self.fsm, self.orchestrator
+        action = decision.action
+        timing = dict(ttft_s=round(decision.ttft, 3), decided_after_s=round(decision.decided_after, 3))
+
+        if action == "WAIT":
+            await decision.close()
+            if allow_wait:
+                # Answer is unfinished: keep the buffer, listen on; decide anyway after WAIT_MAX_S of silence.
+                f.event("decision", eval_id=eid, action="WAIT", question_idx=orch.current_idx, **timing)
+                self._turn(T.LISTENING, "waiting_for_more")
+                self._eval_id += 1
+                self._pending = asyncio.create_task(self._evaluate(
+                    self._eval_id, allow_wait=False, not_before=self._speech_end + WAIT_MAX_S))
+                return
+            f.anomaly("wait_after_timeout", eval_id=eid)
+            action = "ADVANCE_NO_REMARK"
+        if action == "UNKNOWN":
+            f.anomaly("unparseable_decision", eval_id=eid, raw=decision.raw_action)
+            action = "PROBE"
+        if action == "PROBE" and orch.current_probe_count >= q.max_probes:
+            f.event("probe_limit_reached", eval_id=eid, probes=orch.current_probe_count)
+            await decision.close()
+            action = "ADVANCE_NO_REMARK"
+
+        # The answer is consumed: it becomes one transcript entry and part of this question's dialog.
+        del self._answer[:parts]  # only what was judged; a final that just arrived stays
+        self._record("candidate", answer)
+        self._dialog = dialog
+        f.event("decision", eval_id=eid, action=action, question_idx=orch.current_idx, **timing)
+
+        if action == "PROBE":
+            orch.record_probe()
+            await self._speak_stream(decision)
+        elif action == "REPHRASE":
+            line = await decision.full_text() or f"Sure, here it is again. {q.question_text}"
+            self._dialog.append(("interviewer", line))
+            await self._wait(self.say(line))
+        else:  # ADVANCE / ADVANCE_NO_REMARK
+            if action == "ADVANCE":
+                await self._speak_stream(decision)  # the one-line acknowledgement
+            next_q = orch.advance_question()
+            f.set_question(orch.current_idx, f"decision:{action.lower()}", total=len(orch.questions))
+            if next_q is None:
+                asyncio.create_task(self.conclude(reason="completed"))
+                return
+            self._dialog = [("interviewer", next_q.question_text)]
+            f.event("question_asked", question_idx=orch.current_idx)
+            await self._wait(self.say(next_q.question_text))
+
+    async def _speak_stream(self, decision) -> None:
+        await self._wait(self.say(decision.text()))
+        if decision.spoken_text:
+            self._record("interviewer", decision.spoken_text)
+            self._dialog.append(("interviewer", decision.spoken_text))
+
+    # ------------------------------------------------------------------ session
+    def _turn_detector(self):
+        if _env("TURN_DETECTOR", "v1-mini") == "vad":
+            return "vad"
+        try:
+            return inference.TurnDetector(version="v1-mini")
+        except Exception as e:
+            self.fsm.error("turn_detector_unavailable", e)
+            return "vad"
+
     def _build_agent(self) -> Agent:
-        chat_ctx = None
-        if self.orchestrator.transcript:
-            chat_ctx = llm.ChatContext()
-            for turn in self.orchestrator.transcript:
-                chat_ctx.add_message(role="user" if turn.speaker == "candidate" else "assistant", content=turn.text)
-        return Agent(instructions=_instructions_for(self.orchestrator), tools=self.tools, chat_ctx=chat_ctx)
+        return InterviewAgent(self)
 
     def _build_session(self) -> AgentSession:
-        e = self.engines
+        e, f = self.engines, self.fsm
+        if hasattr(e["stt"], "listener"):
+            e["stt"].listener = self
+            self._stt_hooked = True
         session = AgentSession(
-            vad=self.ctx.proc.userdata["vad"],
-            stt=e["stt"],
-            llm=e["llm"],
-            tts=e["tts"],
-            tools=self.tools,
-            # Fully local turn detection: the turn ends after VAD silence plus this delay.
+            vad=self.ctx.proc.userdata["vad"], stt=e["stt"], llm=e["llm"], tts=e["tts"],
             turn_handling={
-                "turn_detection": "vad",
-                "endpointing": {
-                    "min_delay": float(_env("ENDPOINT_MIN_DELAY", "0.8")),
-                    "max_delay": float(_env("ENDPOINT_MAX_DELAY", "3.0")),
-                },
+                "turn_detection": self._turn_detector(),
+                "endpointing": {"min_delay": ENDPOINT_MIN_DELAY, "max_delay": ENDPOINT_MAX_DELAY},
+                "preemptive_generation": {"enabled": False},
             },
         )
-        f, tr = self.fsm, self.tracker
 
         def on_user_state(ev):
-            tr.on_user_state(ev.new_state)
+            if ev.new_state == "speaking":
+                if f.turn == T.AGENT_SPEAKING:
+                    self._turn(T.INTERRUPTED, "barge_in")
+                self._turn(T.USER_SPEAKING, "vad_speech_start")
+                self.on_user_speech_start()
+            elif getattr(ev, "old_state", None) == "speaking":
+                self.on_user_speech_end()
+                self._turn(T.TRANSCRIBING, "vad_speech_end")
 
         def on_agent_state(ev):
-            tr.on_agent_state(ev.new_state)
-            if ev.new_state in ("thinking", "speaking"):
-                self.flush_candidate()
-
-        def on_user_transcribed(ev):
-            text = (getattr(ev, "transcript", "") or "").strip()
-            if getattr(ev, "is_final", True) and text:
-                tr.on_final_transcript(text)
-                self._add_candidate_text(text)
-
-        def on_item_added(ev):
-            item = getattr(ev, "item", None)
-            role = str(getattr(item, "role", "")).lower()
-            text = (getattr(item, "text_content", None) or "").strip() if item else ""
-            if text and ("assistant" in role or "agent" in role):
-                self.flush_candidate()
-                self._record("interviewer", text)
+            if ev.new_state == "speaking" and f.turn != T.USER_SPEAKING:
+                self._turn(T.AGENT_SPEAKING, "playout_started")
+            elif ev.new_state in ("listening", "idle") and f.turn == T.AGENT_SPEAKING:
+                self._turn(T.LISTENING, "playout_finished")
 
         def on_metrics(ev):
-            m = ev.metrics
-            name = type(m).__name__
-            if name == "VADMetrics":
-                return  # periodic, high volume, not useful per turn
-            data = {k: v for k, v in m.model_dump().items()
-                    if isinstance(v, (int, float, str, bool)) and k not in ("type", "timestamp")}
-            f.span(name.replace("Metrics", "").lower(), **data)
+            name = type(ev.metrics).__name__
+            if name != "VADMetrics":
+                data = {k: v for k, v in ev.metrics.model_dump().items()
+                        if isinstance(v, (int, float, str, bool)) and k not in ("type", "timestamp")}
+                f.span(name.replace("Metrics", "").lower(), **data)
 
         def on_error(ev):
             err = ev.error
-            f.error(
-                getattr(err, "type", type(err).__name__),
-                getattr(err, "error", None) if isinstance(getattr(err, "error", None), BaseException) else None,
-                recoverable=getattr(err, "recoverable", None),
-                component=type(ev.source).__name__,
-                label=getattr(err, "label", None),
-                detail=str(err),
-            )
-
-        def on_speech_created(ev):
-            f.event("speech_created", source=ev.source, user_initiated=ev.user_initiated)
-
-        def on_tools_executed(ev):
-            names = [getattr(c, "name", "?") for c in getattr(ev, "function_calls", [])]
-            f.event("tools_executed", tools=names)
+            inner = getattr(err, "error", None)
+            f.error(getattr(err, "type", type(err).__name__), inner if isinstance(inner, BaseException) else None,
+                    recoverable=getattr(err, "recoverable", None), component=type(ev.source).__name__,
+                    detail=str(err))
 
         def on_close(ev):
             reason = getattr(ev.reason, "value", str(ev.reason))
             self.session_alive = False
-            self.flush_candidate()
             if ev.error is not None:
                 inner = getattr(ev.error, "error", None)
                 f.error(f"session_close:{getattr(ev.error, 'type', 'error')}",
-                        inner if isinstance(inner, BaseException) else None,
-                        recoverable=False, detail=str(ev.error))
-            tr.on_session_closed(reason)
+                        inner if isinstance(inner, BaseException) else None, recoverable=False, detail=str(ev.error))
+            self._turn(T.IDLE, f"session_closed:{reason}")
             f.event("session_closed", reason=reason)
             asyncio.create_task(self._after_close(reason))
 
-        handlers = {
-            "user_state_changed": on_user_state,
-            "agent_state_changed": on_agent_state,
-            "user_input_transcribed": on_user_transcribed,
-            "conversation_item_added": on_item_added,
-            "metrics_collected": on_metrics,
-            "error": on_error,
-            "speech_created": on_speech_created,
-            "function_tools_executed": on_tools_executed,
-            "close": on_close,
-            "user_transcription_timeout": lambda ev: f.anomaly("user_transcription_timeout"),
-            "agent_false_interruption": lambda ev: f.event("agent_false_interruption"),
-            "overlapping_speech": lambda ev: f.event("overlapping_speech"),
-        }
-        for name, fn in handlers.items():
+        for name, fn in {"user_state_changed": on_user_state, "agent_state_changed": on_agent_state,
+                         "metrics_collected": on_metrics,
+                         "error": on_error, "close": on_close}.items():
             session.on(name, self._guard(name, fn))
         return session
 
+    async def _warm_llm(self) -> None:
+        """Open the Gemini connection before the first answer so it doesn't pay the cold start."""
+        try:
+            ctx = llm.ChatContext()
+            ctx.add_message(role="user", content="Reply with the single word OK.")
+            async with self.engines["llm"].chat(chat_ctx=ctx) as stream:
+                async for _ in stream:
+                    break
+            self.fsm.event("llm_warmed")
+        except Exception as e:
+            self.fsm.error("llm_warmup", e)
+
     async def start(self, opening: str) -> None:
         """Start (or restart) the live conversation. opening: 'greeting' | 'resume'."""
-        self.agent = self._build_agent()
         self.session = self._build_session()
-        await self.session.start(room=self.ctx.room, agent=self.agent)
+        await self.session.start(room=self.ctx.room, agent=self._build_agent())
         self.session_alive = True
         self.fsm.event("session_started", opening=opening, recoveries=self.recoveries)
-
-        # Allow WebRTC jitter buffer to stabilize before streaming audio
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(float(_env("GREETING_DELAY_S", "0.2")))  # candidate's audio track settles
 
         failed_while_concluding = self.failed_from in (Phase.CONCLUDING, Phase.CLOSING_SPEECH)
         self.failed_from = None
         if failed_while_concluding or self.orchestrator.is_finished():
-            # We failed while wrapping up: go straight back to the goodbye.
             self.fsm.transition_phase(Phase.INTERVIEWING, "resume_into_conclusion")
             await self.conclude(reason="resumed")
             return
+        if self.engines.get("llm") is not None:
+            asyncio.create_task(self._warm_llm())
 
         q = self.orchestrator.get_active_question()
         if opening == "resume":
-            instructions = (
-                "The connection to the candidate dropped briefly and the interview is resuming. "
-                "In one short sentence apologise for the interruption, then concisely re-ask the current question"
-                + (f": '{q.question_text}'. " if q else ". ")
-                + "Do NOT greet the candidate again or reintroduce yourself."
-            )
-        elif q:
-            instructions = (
-                f"Give a brief, natural greeting to the candidate for {self.role_phrase}. "
-                f"Introduce yourself concisely as their AI interviewer and immediately ask the first question: "
-                f"'{q.question_text}'. "
-                f"CRITICAL DIRECTIVE: Do NOT state that you have prepared 3 questions, do NOT mention any scripts, phases, or question numbers. "
-                f"Simply greet warmly (e.g. 'Hello, welcome to your interview! Let's get started with our first question...') "
-                f"and present the question."
-            )
+            line = ("Sorry about that, we lost the connection for a moment. Let's pick up where we left off. "
+                    + q.question_text)
         else:
-            instructions = f"Warmly welcome the candidate to {self.role_phrase} and ask if they are ready to begin."
-
-        handle = self.session.generate_reply(instructions=instructions)
-        try:
-            await handle.wait_for_playout()
-        except Exception as e:
-            self.fsm.error("opening_playout", e)
+            line = (f"Hello, and welcome to {self.role_phrase}. I'm your AI interviewer. "
+                    f"Let's get started with the first question. {q.question_text}")
+        self._dialog, self._answer = [("interviewer", q.question_text)], []
+        self.fsm.event("opening_spoken", opening=opening)
+        await self._wait(self.say(line))
         if self.fsm.phase in (Phase.GREETING, Phase.RESUMING):
             self.fsm.transition_phase(Phase.INTERVIEWING, "opening_delivered")
 
-    # -------------------------------------------------------- lifecycle
+    # ------------------------------------------------------------------ lifecycle
     async def _after_close(self, reason: str) -> None:
         f = self.fsm
         if f.phase in DONE_PHASES:
@@ -360,8 +480,7 @@ class InterviewRuntime:
             if self.candidate_present() and self.recoveries < MAX_RECOVERIES:
                 await self.recover()
             else:
-                f.event("recovery_skipped", candidate_present=self.candidate_present(),
-                        recoveries=self.recoveries, max_recoveries=MAX_RECOVERIES)
+                f.event("recovery_skipped", candidate_present=self.candidate_present(), recoveries=self.recoveries)
                 await self.evaluate("session_error_unrecovered")
         elif reason == "participant_disconnected":
             await self.evaluate("candidate_left")
@@ -385,32 +504,14 @@ class InterviewRuntime:
                 f.event("conclude_ignored", reason=reason, phase=f.phase.value)
                 return
             f.transition_phase(Phase.CONCLUDING, reason)
-
+        self.on_user_speech_start("concluding")
         await self.publish_control({"type": "INTERVIEW_CONCLUDING", "reason": reason})
 
         if self.session_alive and self.session is not None:
-            if reason == "explicit":
-                close_prompt = (
-                    f"The candidate has concluded the interview. Warmly thank them for their time and thoughtful responses today "
-                    f"in {self.role_phrase}. "
-                    f"Let them know that their evaluation report is now being finalized and wish them a great day. "
-                    f"Keep it concise, friendly, and natural (1 to 2 sentences). Do NOT ask any further questions."
-                )
-                user_prompt = "The interview has been concluded. Please speak your warm concluding remarks aloud now."
-            else:
-                close_prompt = user_prompt = None
-
-            f.transition_phase(Phase.CLOSING_SPEECH, "closing_reply_requested")
-            if reason == "explicit":
-                handle = self.session.generate_reply(
-                    instructions=close_prompt, user_input=user_prompt, allow_interruptions=False,
-                )
-            else:
-                # Questions finished: the model has just acknowledged the last answer, so say one
-                # fixed closing line instead of asking it for another goodbye.
-                handle = self.say(CLOSING_LINE, allow_interruptions=False)
+            f.transition_phase(Phase.CLOSING_SPEECH, "closing_line")
+            handle = self.say(EXPLICIT_CLOSING_LINE if reason == "explicit" else CLOSING_LINE,
+                              allow_interruptions=False)
             try:
-                # Safety net only for a stuck LLM/TTS call; normal closings finish well inside it.
                 if handle is not None:
                     await asyncio.wait_for(handle.wait_for_playout(), timeout=60.0)
                 f.event("closing_playout_finished")
@@ -419,8 +520,7 @@ class InterviewRuntime:
             except Exception as e:
                 f.error("closing_playout", e)
             if f.phase != Phase.CLOSING_SPEECH:
-                # The session died mid-goodbye; recovery owns the interview now.
-                f.event("conclude_superseded", phase=f.phase.value)
+                f.event("conclude_superseded", phase=f.phase.value)  # session died mid-goodbye
                 return
         else:
             f.anomaly("conclude_without_live_session", reason=reason)
@@ -436,15 +536,10 @@ class InterviewRuntime:
             if f.phase in DONE_PHASES:
                 return
             f.transition_phase(Phase.EVALUATING, cause)
-        self.flush_candidate()
+        if self._answer:  # an answer that never got a decision still belongs in the transcript
+            self._record("candidate", " ".join(self._answer))
+            self._answer = []
         try:
-            # Fall back to the session history if live transcription captured nothing
-            if not self.orchestrator.transcript and self.session is not None:
-                for item in getattr(self.session.history, "messages", []):
-                    txt = getattr(item, "text_content", None)
-                    if txt:
-                        self.orchestrator.append_transcript(str(getattr(item, "role", "candidate")), str(txt))
-                f.event("transcript_fallback_from_history", turns=len(self.orchestrator.transcript))
             report = await generate_evaluation_report(self.orchestrator)
             f.event("evaluation_saved", overall_score=getattr(report, "overall_score", None),
                     transcript_turns=len(self.orchestrator.transcript))
@@ -454,8 +549,8 @@ class InterviewRuntime:
             f.transition_phase(Phase.ENDED, "evaluation_failed")
 
 
+# ---------------------------------------------------------------------- worker entrypoint
 async def entrypoint(ctx: JobContext):
-    """Main worker entrypoint for an interview session (any role)."""
     fsm = InterviewFSM(job_id=ctx.job.id, room=ctx.room.name)
     try:
         await _run_interview(ctx, fsm)
@@ -468,13 +563,10 @@ async def entrypoint(ctx: JobContext):
 
 
 async def _run_interview(ctx: JobContext, fsm: InterviewFSM) -> None:
-    logger.info(f"Connecting to room: {ctx.room.name}")
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
     fsm.transition_phase(Phase.WAITING_FOR_CANDIDATE, "room_connected")
 
-    # Verify Gemini API key is present
-    raw_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    gemini_key = raw_key.strip().strip('"').strip("'") if raw_key else None
+    gemini_key = _env("GEMINI_API_KEY", "") or _env("GOOGLE_API_KEY", "")
     if not gemini_key:
         fsm.bind(f"job_{ctx.job.id}")
         fsm.error("config", None, detail="GEMINI_API_KEY is not set in backend/.env")
@@ -482,13 +574,9 @@ async def _run_interview(ctx: JobContext, fsm: InterviewFSM) -> None:
         fsm.transition_phase(Phase.ENDED, "cannot_start")
         return
 
-    # Wait for the candidate participant to join the room
     participant = await ctx.wait_for_participant()
     candidate_id = participant.identity or "candidate-001"
-
-    # Inspect participant metadata for session_id and the role chosen in the UI
-    session_id = None
-    meta_role = ""
+    session_id, meta_role = None, ""
     if getattr(participant, "metadata", None):
         try:
             meta = json.loads(participant.metadata)
@@ -497,109 +585,66 @@ async def _run_interview(ctx: JobContext, fsm: InterviewFSM) -> None:
         except Exception as e:
             fsm.error("participant_metadata", e)
 
-    # The trace file is keyed by the interview session; resume it if it stopped mid-conversation.
     session_key = session_id or candidate_id
     resume: ResumeState | None = find_resumable(session_key, RESUME_WINDOW_S)
     trace_path = fsm.bind(session_key, resume=resume)
     fsm.transition_phase(Phase.CONFIGURING, "candidate_joined", identity=candidate_id,
                          session_id=session_id, trace=os.path.basename(trace_path))
-    logger.info(f"Candidate {candidate_id} joined; tracing to {trace_path}")
 
-    # Pipeline configuration: self-hosted STT/TTS on the GPU, Gemini for the LLM only
-    llm_model = _env("LLM_MODEL", "gemini-3.1-flash-lite")
-    stt_engine = ctx.proc.userdata.get("stt") or moonshine_from_env()  # Moonshine streaming, in-process
-    tts_base_url = _env("TTS_BASE_URL", "http://localhost:8890/v1")
-    tts_model = _env("TTS_MODEL", "kitten-tts-2-mini")
-    tts_voice = _env("TTS_VOICE", "default")
-    tts_sample_rate = int(_env("TTS_SAMPLE_RATE", "24000"))
-    interview_locale = _env("INTERVIEW_LOCALE", "en-US")
-    # Role priority: resume session > role entered when joining > ROLE_TITLE env > general interview
     role_title = meta_role or _env("ROLE_TITLE", GENERAL_ROLE)
-
-    # Load personalized resume questions if available
-    custom_data = SessionStore().load_custom_questions(session_id or candidate_id)
-    custom_questions = None
-    if custom_data and custom_data.get("questions"):
-        custom_questions = custom_data["questions"]
-        if custom_data.get("role_title") and custom_data["role_title"] != GENERAL_ROLE:
-            role_title = custom_data["role_title"]
-
-    orchestrator = InterviewOrchestrator(
-        candidate_id=candidate_id,
-        role_title=role_title,
-        locale=interview_locale,
-        questions=custom_questions,
-    )
+    custom = SessionStore().load_custom_questions(session_key)
+    questions = None
+    if custom and custom.get("questions"):
+        questions = custom["questions"]
+        if custom.get("role_title") and custom["role_title"] != GENERAL_ROLE:
+            role_title = custom["role_title"]
+    orchestrator = InterviewOrchestrator(candidate_id=candidate_id, role_title=role_title,
+                                         locale=_env("INTERVIEW_LOCALE", "en-US"), questions=questions)
     if resume is not None:
         orchestrator.current_idx = min(resume.question_idx, len(orchestrator.questions))
         for t in resume.transcript:
             orchestrator.transcript.append(TranscriptTurn(speaker=t["speaker"], text=t["text"], timestamp=t["ts"]))
     fsm.question_idx = orchestrator.current_idx
 
-    fsm.event(
-        "configured",
-        role=role_title,
-        questions=len(orchestrator.questions),
-        custom_questions=bool(custom_questions),
-        llm=llm_model, stt=stt_engine.model, tts=f"{tts_model}/{tts_voice} @ {tts_base_url}",
-        vad_min_silence=_env("VAD_MIN_SILENCE", "0.55"),
-        endpoint_min=_env("ENDPOINT_MIN_DELAY", "0.8"), endpoint_max=_env("ENDPOINT_MAX_DELAY", "3.0"),
-        resumed=resume is not None,
-        resumed_from=resume.last_phase.value if resume else None,
-    )
-
-    # STT -> LLM -> TTS pipeline. STT is Moonshine streaming in this process; the TTS server is
-    # OpenAI-compatible, so the stock openai plugin talks to it (the api_key is a placeholder).
+    llm_model = _env("LLM_MODEL", "gemini-3.1-flash-lite")
+    tts_url, tts_model, tts_voice = (_env("TTS_BASE_URL", "http://localhost:8890/v1"),
+                                     _env("TTS_MODEL", "kitten-tts-2-mini"), _env("TTS_VOICE", "default"))
     engines = {
-        "stt": stt_engine,
+        "stt": ctx.proc.userdata.get("stt") or moonshine_from_env(),
         "llm": google.LLM(model=llm_model, api_key=gemini_key, temperature=float(_env("LLM_TEMPERATURE", "0.6"))),
-        "tts": openai.TTS(base_url=tts_base_url, api_key="local", model=tts_model, voice=tts_voice,
-                          response_format="pcm", sample_rate=tts_sample_rate),
+        "tts": openai.TTS(base_url=tts_url, api_key="local", model=tts_model, voice=tts_voice,
+                          response_format="pcm", sample_rate=int(_env("TTS_SAMPLE_RATE", "24000"))),
     }
+    fsm.event("configured", role=role_title, questions=len(orchestrator.questions), custom_questions=bool(questions),
+              llm=llm_model, stt=engines["stt"].model, tts=f"{tts_model}/{tts_voice}",
+              turn_detector=_env("TURN_DETECTOR", "v1-mini"), endpoint_min=ENDPOINT_MIN_DELAY,
+              endpoint_max=ENDPOINT_MAX_DELAY, silence_gate=SILENCE_GATE_S, wait_max=WAIT_MAX_S,
+              resumed=resume is not None)
 
     role_phrase = "today's interview" if role_title == GENERAL_ROLE else f"the interview for the {role_title} role"
     rt = InterviewRuntime(ctx, fsm, orchestrator, candidate_id, role_phrase, engines)
 
-    # ---- room-level signals
-    def on_data_received(packet):
-        msg = json.loads(getattr(packet, "data", b"").decode("utf-8"))
-        if msg.get("type") == "END_INTERVIEW":
+    def on_data(packet):
+        if json.loads(packet.data.decode("utf-8")).get("type") == "END_INTERVIEW":
             fsm.event("end_requested_by_candidate")
             asyncio.create_task(rt.conclude(reason="explicit"))
-
-    def on_participant_disconnected(p: rtc.RemoteParticipant):
-        if p.identity == candidate_id:
-            fsm.event("candidate_left_room")
-
-    def on_track_muted(p, publication):
-        if getattr(p, "identity", None) == candidate_id:
-            fsm.event("candidate_mic_muted")
-
-    def on_track_unmuted(p, publication):
-        if getattr(p, "identity", None) == candidate_id:
-            fsm.event("candidate_mic_unmuted")
-
-    def on_track_subscribed(track, publication, p):
-        fsm.event("track_subscribed", participant=p.identity, kind=str(track.kind))
 
     def on_room_disconnected(*args):
         fsm.event("agent_room_disconnected", reason=str(args[0]) if args else None)
         asyncio.create_task(rt.evaluate("agent_room_disconnected"))
 
-    for name, fn in {
-        "data_received": on_data_received,
-        "participant_disconnected": on_participant_disconnected,
-        "track_muted": on_track_muted,
-        "track_unmuted": on_track_unmuted,
-        "track_subscribed": on_track_subscribed,
-        "disconnected": on_room_disconnected,
-    }.items():
+    def candidate_event(name):
+        return lambda p, *a: fsm.event(name) if getattr(p, "identity", None) == candidate_id else None
+
+    for name, fn in {"data_received": on_data, "disconnected": on_room_disconnected,
+                     "participant_disconnected": candidate_event("candidate_left_room"),
+                     "track_muted": candidate_event("candidate_mic_muted"),
+                     "track_unmuted": candidate_event("candidate_mic_unmuted")}.items():
         ctx.room.on(name, rt._guard(f"room:{name}", fn))
 
     async def on_shutdown(reason: str = ""):
         fsm.event("job_shutdown", reason=reason)
         await rt.evaluate("job_shutdown")
-
     ctx.add_shutdown_callback(on_shutdown)
 
     if resume is not None:
@@ -613,11 +658,8 @@ async def _run_interview(ctx: JobContext, fsm: InterviewFSM) -> None:
 
 
 if __name__ == "__main__":
-    cli.run_app(
-        WorkerOptions(
-            entrypoint_fnc=entrypoint,
-            prewarm_fnc=prewarm,
-            num_idle_processes=int(os.getenv("NUM_IDLE_PROCESSES", "1")),
-            shutdown_process_timeout=float(os.getenv("SHUTDOWN_PROCESS_TIMEOUT", "60.0")),
-        )
-    )
+    cli.run_app(WorkerOptions(
+        entrypoint_fnc=entrypoint, prewarm_fnc=prewarm,
+        num_idle_processes=int(_env("NUM_IDLE_PROCESSES", "1")),
+        shutdown_process_timeout=float(_env("SHUTDOWN_PROCESS_TIMEOUT", "60.0")),
+    ))

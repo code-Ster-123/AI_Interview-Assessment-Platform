@@ -47,6 +47,10 @@ class MoonshineSTT(stt.STT):
         self._load_lock = threading.Lock()
         # One worker thread: Moonshine calls are blocking and must not run on the event loop.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="moonshine")
+        # Optional observer (the interview runtime): on_stt_final(text) for every final line, and
+        # on_stt_flushed(requested_at) once a flush has been fully processed, i.e. every bit of audio
+        # received before the flush has been transcribed and its finals delivered.
+        self.listener = None
 
     @property
     def model(self) -> str:
@@ -91,6 +95,19 @@ class MoonshineStream(stt.RecognizeStream):
         self._lines: dict[int, str] = {}  # open line id -> latest text
         self._speaking = False
         self._request_id = uuid.uuid4().hex
+        self._flush_requested_at: list[float] = []  # loop time of each flush, in audio order
+
+    def flush(self) -> None:
+        self._flush_requested_at.append(asyncio.get_running_loop().time())
+        super().flush()
+
+    def _notify(self, method: str, *args) -> None:
+        listener = self._owner.listener
+        if listener is not None:
+            try:
+                getattr(listener, method)(*args)
+            except Exception:
+                logger.exception("stt listener %s failed", method)
 
     # -- worker-thread side
     def _open(self):
@@ -131,6 +148,7 @@ class MoonshineStream(stt.RecognizeStream):
                         self._speaking = True
                         self._send(stt.SpeechEventType.START_OF_SPEECH)
                     self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text)
+                    self._notify("on_stt_final", text)
             elif isinstance(ev, LineTextChanged) and text and not line.is_complete:
                 if not self._speaking:
                     self._speaking = True
@@ -175,6 +193,8 @@ class MoonshineStream(stt.RecognizeStream):
                 else:  # end of turn: commit whatever is still open
                     await flush_audio()
                     self._publish(await loop.run_in_executor(ex, self._finalize, stream))
+                    requested_at = self._flush_requested_at.pop(0) if self._flush_requested_at else loop.time()
+                    self._notify("on_stt_flushed", requested_at)
             await flush_audio()
             self._publish(await loop.run_in_executor(ex, self._finalize, stream))
         finally:
