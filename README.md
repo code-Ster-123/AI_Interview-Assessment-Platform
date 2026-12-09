@@ -72,6 +72,30 @@ flowchart TD
 
 ---
 
+## ⏱️ Latency
+
+Response latency is the time from when the candidate stops speaking to the interviewer's first audio. The figures are from one interview on the current build (5 replies, measured from the trace).
+
+| Stage | p50 | p90 |
+|---|---:|---:|
+| Silence gate: 2 s after the last speech, plus waiting for the STT to finish | 2.00 s | 2.23 s |
+| Gemini time to first token (runs during the gate) | 0.98 s | 1.22 s |
+| Wait for Gemini after the gate opens | 0.78 s | 1.27 s |
+| Decision to first audio (KittenTTS on local GPU, plus playout) | 0.60 s | 0.64 s |
+| **Candidate stops → interviewer speaks** | **3.39 s** | **4.12 s** |
+
+The 2 s gate is deliberate. It lets the candidate pause mid-answer without being cut off, and Gemini evaluates the answer during that wait. The [decision log](docs/DECISION_LOG.md) explains the design (decisions 10 and 11).
+
+To reproduce the table from your own interviews, run this from `backend/`:
+
+```bash
+python latency_report.py
+```
+
+The script reads every gated trace in `backend/traces/`.
+
+---
+
 ## 📁 Project Structure
 
 ```
