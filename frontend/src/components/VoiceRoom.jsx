@@ -174,8 +174,9 @@ export function VoiceRoom({ onDisconnect }) {
   }, [room]);
 
   // LiveKit Agents 1.x publishes live captions as text streams on "lk.transcription":
-  // the agent's speech arrives as incremental chunks, the candidate's (Parakeet STT) as
-  // per-segment updates. Upsert one log entry per segment id.
+  // the agent's speech arrives as incremental chunks, the candidate's (Moonshine STT) as one
+  // segment per spoken line. Consecutive segments from the same speaker are one answer, so they
+  // share one log entry: each segment's text is kept by id (it updates live) and joined in order.
   useEffect(() => {
     if (!room) return;
     const TOPIC = "lk.transcription";
@@ -191,10 +192,23 @@ export function VoiceRoom({ onDisconnect }) {
           text += chunk;
           const current = text;
           setTranscripts((prev) => {
-            const idx = prev.findIndex((t) => t.id === segmentId);
-            if (idx === -1) return [...prev, { id: segmentId, sender, text: current, time }];
             const next = prev.slice();
-            next[idx] = { ...next[idx], text: current };
+            let idx = next.findIndex((t) => t.order?.includes(segmentId));
+            if (idx === -1) {
+              const last = next[next.length - 1];
+              if (last?.order && last.sender === sender) {
+                idx = next.length - 1;  // same speaker still talking: extend their entry
+                next[idx] = { ...last, order: [...last.order, segmentId] };
+              } else {
+                next.push({ id: segmentId, sender, time, order: [segmentId], parts: {} });
+                idx = next.length - 1;
+              }
+            } else {
+              next[idx] = { ...next[idx] };
+            }
+            const entry = next[idx];
+            entry.parts = { ...entry.parts, [segmentId]: current };
+            entry.text = entry.order.map((s) => entry.parts[s] || "").join(" ").replace(/\s+/g, " ").trim();
             return next;
           });
         }
